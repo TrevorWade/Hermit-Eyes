@@ -101,7 +101,17 @@ pub fn is_short_redirect_url(url: &Url) -> bool {
 
 pub fn unescape_json_url(raw: &str) -> String {
     let mut out = raw
+        .replace(r"\\\/", "/")
+        .replace(r"\\/", "/")
         .replace(r"\/", "/")
+        .replace(r"\\u002F", "/")
+        .replace(r"\\u002f", "/")
+        .replace(r"\\u0026", "&")
+        .replace(r"\\u003D", "=")
+        .replace(r"\\u003d", "=")
+        .replace(r"\\u003F", "?")
+        .replace(r"\\u003f", "?")
+        .replace(r"\\u0025", "%")
         .replace(r"\u002F", "/")
         .replace(r"\u002f", "/")
         .replace(r"\u0026", "&")
@@ -110,6 +120,7 @@ pub fn unescape_json_url(raw: &str) -> String {
         .replace(r"\u003F", "?")
         .replace(r"\u003f", "?")
         .replace(r"\u0025", "%")
+        .replace(r#"\""#, "\"")
         .replace("&amp;", "&");
     if out.starts_with("//") {
         out = format!("https:{out}");
@@ -313,6 +324,12 @@ mod tests {
         assert_eq!(
             unescape_json_url(escaped),
             "https://video.xx.fbcdn.net/v/t42.1790-2/clip.mp4?_nc_cat=1&ccb=1-7&_nc_sid=5a057b"
+        );
+
+        let double_escaped = r"https:\\\/\\\/scontent.cdninstagram.com\\\/v\\\/reel.mp4?oe=abc\\u0026oh=xyz";
+        assert_eq!(
+            unescape_json_url(double_escaped),
+            "https://scontent.cdninstagram.com/v/reel.mp4?oe=abc&oh=xyz"
         );
     }
 

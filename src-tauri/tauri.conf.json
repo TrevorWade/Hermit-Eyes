@@ -24,6 +24,19 @@
       "csp": null
     }
   },
+  "plugins": {
+    "deep-link": {
+      "desktop": {
+        "schemes": ["hermiteyes"]
+      },
+      "mobile": [
+        {
+          "scheme": ["hermiteyes"],
+          "appLink": false
+        }
+      ]
+    }
+  },
   "bundle": {
     "active": true,
     "targets": "all",
