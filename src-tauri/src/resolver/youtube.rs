@@ -7,6 +7,7 @@ use serde_json::{json, Value};
 use url::Url;
 
 use crate::models::{Platform, ResolveDiagnostics, ResolverError};
+use crate::resolver::captions::ExtractedSubtitle;
 use crate::resolver::url_utils::{
     classify_reqwest_error, default_browser_headers, encode_url_component,
     follow_redirects_with_body, DESKTOP_CHROME_UA,
@@ -31,6 +32,7 @@ pub(crate) struct YouTubeParsed {
     pub stream_url: Option<String>,
     pub content_type: Option<String>,
     pub status: Option<String>,
+    pub subtitle_tracks: Vec<ExtractedSubtitle>,
 }
 
 #[derive(Clone, Copy)]
@@ -153,6 +155,21 @@ impl PlatformExtractor for YouTubeExtractor {
                         if parsed.duration_secs.is_none() {
                             parsed.duration_secs = candidate.duration_secs;
                         }
+                        if parsed.subtitle_tracks.is_empty() && !candidate.subtitle_tracks.is_empty()
+                        {
+                            parsed.subtitle_tracks = candidate
+                                .subtitle_tracks
+                                .iter()
+                                .cloned()
+                                .map(|mut t| {
+                                    t.headers = vec![(
+                                        "User-Agent".to_string(),
+                                        profile.user_agent.to_string(),
+                                    )];
+                                    t
+                                })
+                                .collect();
+                        }
                         if let Some(ref candidate_url) = candidate.stream_url {
                             let probe_status = probe_youtube_stream(
                                 ctx.client,
@@ -164,6 +181,19 @@ impl PlatformExtractor for YouTubeExtractor {
                                 parsed.stream_url = Some(candidate_url.clone());
                                 parsed.content_type = candidate.content_type;
                                 stream_ua = profile.user_agent;
+                                if !candidate.subtitle_tracks.is_empty() {
+                                    parsed.subtitle_tracks = candidate
+                                        .subtitle_tracks
+                                        .into_iter()
+                                        .map(|mut t| {
+                                            t.headers = vec![(
+                                                "User-Agent".to_string(),
+                                                profile.user_agent.to_string(),
+                                            )];
+                                            t
+                                        })
+                                        .collect();
+                                }
                                 notes.push(format!(
                                     "innertube {} stream probe ok ({})",
                                     profile.name,
@@ -221,6 +251,7 @@ impl PlatformExtractor for YouTubeExtractor {
                 duration_secs: parsed.duration_secs,
                 direct_stream,
                 embed_url,
+                subtitle_tracks: parsed.subtitle_tracks,
                 diagnostics: ResolveDiagnostics {
                     redirect_chain,
                     extractor_notes: notes,
@@ -419,6 +450,57 @@ pub(crate) fn parse_innertube_response(raw_json: &str) -> YouTubeParsed {
         }
     }
 
+    if let Some(tracks) = val
+        .get("captions")
+        .and_then(|c| c.get("playerCaptionsTracklistRenderer"))
+        .and_then(|r| r.get("captionTracks"))
+        .and_then(|t| t.as_array())
+    {
+        for (idx, tr) in tracks.iter().enumerate() {
+            let Some(base_url) = tr.get("baseUrl").and_then(|u| u.as_str()) else {
+                continue;
+            };
+            if !base_url.starts_with("http") {
+                continue;
+            }
+            let url = if base_url.contains("fmt=") {
+                base_url.to_string()
+            } else if base_url.contains('?') {
+                format!("{base_url}&fmt=vtt")
+            } else {
+                format!("{base_url}?fmt=vtt")
+            };
+            let language = tr
+                .get("languageCode")
+                .and_then(|l| l.as_str())
+                .unwrap_or("und")
+                .to_string();
+            let label = tr
+                .get("name")
+                .and_then(|n| {
+                    n.get("simpleText").and_then(|s| s.as_str()).or_else(|| {
+                        n.get("runs")
+                            .and_then(|r| r.as_array())
+                            .and_then(|arr| arr.first())
+                            .and_then(|item| item.get("text"))
+                            .and_then(|t| t.as_str())
+                    })
+                })
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(language.as_str())
+                .to_string();
+            let is_auto_generated = tr.get("kind").and_then(|k| k.as_str()) == Some("asr");
+            out.subtitle_tracks.push(ExtractedSubtitle {
+                id: format!("yt-{idx}-{language}"),
+                url,
+                language,
+                label,
+                is_auto_generated,
+                headers: Vec::new(),
+            });
+        }
+    }
+
     out
 }
 
@@ -502,5 +584,41 @@ mod tests {
             Some("https://rr1---sn.googlevideo.com/videoplayback?itag=22")
         );
         assert_eq!(parsed.content_type.as_deref(), Some("video/mp4"));
+    }
+
+    #[test]
+    fn parses_innertube_caption_tracks() {
+        let fixture = r#"{
+            "captions": {
+                "playerCaptionsTracklistRenderer": {
+                    "captionTracks": [
+                        {
+                            "baseUrl": "https://www.youtube.com/api/timedtext?v=abc123&lang=en",
+                            "name": { "simpleText": "English" },
+                            "languageCode": "en"
+                        },
+                        {
+                            "baseUrl": "https://www.youtube.com/api/timedtext?v=abc123&lang=es&fmt=srv3",
+                            "name": { "runs": [{ "text": "Spanish (auto-generated)" }] },
+                            "languageCode": "es",
+                            "kind": "asr"
+                        }
+                    ]
+                }
+            }
+        }"#;
+        let parsed = parse_innertube_response(fixture);
+        assert_eq!(parsed.subtitle_tracks.len(), 2);
+        assert_eq!(
+            parsed.subtitle_tracks[0].url,
+            "https://www.youtube.com/api/timedtext?v=abc123&lang=en&fmt=vtt"
+        );
+        assert!(!parsed.subtitle_tracks[0].is_auto_generated);
+        assert_eq!(parsed.subtitle_tracks[0].label, "English");
+        assert_eq!(
+            parsed.subtitle_tracks[1].url,
+            "https://www.youtube.com/api/timedtext?v=abc123&lang=es&fmt=srv3"
+        );
+        assert!(parsed.subtitle_tracks[1].is_auto_generated);
     }
 }

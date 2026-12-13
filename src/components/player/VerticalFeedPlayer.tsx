@@ -1,4 +1,13 @@
-import { useCallback, useEffect, useRef, useState, type TouchEvent } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type MouseEvent,
+  type PointerEvent,
+  type TouchEvent,
+} from "react";
 import {
   AlertTriangle,
   ChevronDown,
@@ -14,6 +23,7 @@ import { api } from "../../lib/api";
 import { readClipboardTextSafe } from "../../lib/intake";
 import { setPlaybackWakeLock } from "../../lib/wakeLock";
 import { useAppStore } from "../../stores/useAppStore";
+import type { CaptionCue, CaptionTrackInfo } from "../../types/media";
 import { PlatformTag } from "../ui/primitives";
 import { ClipboardHomeHero } from "./ClipboardHomeHero";
 import { OfflineProgressButton } from "./OfflineProgressButton";
@@ -42,6 +52,8 @@ export function VerticalFeedPlayer() {
   const setVolume = useAppStore((s) => s.setVolume);
   const muted = useAppStore((s) => s.muted);
   const setMuted = useAppStore((s) => s.setMuted);
+  const captionsEnabled = useAppStore((s) => s.captionsEnabled);
+  const setCaptionsEnabled = useAppStore((s) => s.setCaptionsEnabled);
 
   const playNext = useAppStore((s) => s.playNext);
   const playPrev = useAppStore((s) => s.playPrev);
@@ -65,10 +77,14 @@ export function VerticalFeedPlayer() {
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const prevSourceKeyRef = useRef<string | null>(null);
+  const prevMediaIdRef = useRef<string | null>(null);
   const pendingSeekRef = useRef<number | null>(null);
   const recoveryAttemptedForIdRef = useRef<string | null>(null);
   const lastSavedProgressAtRef = useRef<number>(0);
   const touchStartRef = useRef<{ x: number; y: number } | null>(null);
+  const hideTimerRef = useRef<number | null>(null);
+  const isScrubbingRef = useRef(false);
+  const captionReqRef = useRef(0);
 
   const [viewMode, setViewMode] = useState<"direct" | "embed">("direct");
   const [isPlaying, setIsPlaying] = useState(false);
@@ -78,9 +94,81 @@ export function VerticalFeedPlayer() {
   const [isRecovering, setIsRecovering] = useState(false);
   const [showMobileDrawer, setShowMobileDrawer] = useState(false);
 
+  const [controlsVisible, setControlsVisible] = useState(true);
+  const [menuOpen, setMenuOpen] = useState(false);
+
+  const [captionTracks, setCaptionTracks] = useState<CaptionTrackInfo[]>([]);
+  const [selectedCaptionTrackId, setSelectedCaptionTrackId] = useState<
+    string | null
+  >(null);
+  const [captionCues, setCaptionCues] = useState<CaptionCue[]>([]);
+  const [captionsLoading, setCaptionsLoading] = useState(false);
+  const [captionsCheckedForId, setCaptionsCheckedForId] = useState<
+    string | null
+  >(null);
+
   const sourceKey = media
     ? `${media.id}::${media.stream_proxy_url ?? media.embed_url}::${media.playback_mode}`
     : null;
+
+  const clearHideTimer = useCallback(() => {
+    if (hideTimerRef.current !== null) {
+      window.clearTimeout(hideTimerRef.current);
+      hideTimerRef.current = null;
+    }
+  }, []);
+
+  const scheduleHide = useCallback(
+    (delayMs = 2200) => {
+      clearHideTimer();
+      const video = videoRef.current;
+      if (
+        !video ||
+        video.paused ||
+        video.ended ||
+        menuOpen ||
+        isScrubbingRef.current
+      ) {
+        return;
+      }
+      hideTimerRef.current = window.setTimeout(() => {
+        setControlsVisible(false);
+        setMenuOpen(false);
+        hideTimerRef.current = null;
+      }, delayMs);
+    },
+    [clearHideTimer, menuOpen]
+  );
+
+  const revealControls = useCallback(
+    (delayMs = 2600) => {
+      setControlsVisible(true);
+      scheduleHide(delayMs);
+    },
+    [scheduleHide]
+  );
+
+  useEffect(() => {
+    return () => clearHideTimer();
+  }, [clearHideTimer]);
+
+  // Reset caption state cleanly when switching to a different video.
+  useEffect(() => {
+    const nextId = media?.id ?? null;
+    if (prevMediaIdRef.current === nextId) {
+      if (media?.caption_tracks?.length && captionTracks.length === 0) {
+        setCaptionTracks(media.caption_tracks);
+      }
+      return;
+    }
+    prevMediaIdRef.current = nextId;
+    captionReqRef.current += 1;
+    setCaptionTracks(media?.caption_tracks ?? []);
+    setSelectedCaptionTrackId(null);
+    setCaptionCues([]);
+    setCaptionsLoading(false);
+    setCaptionsCheckedForId(null);
+  }, [media?.id, media?.caption_tracks, captionTracks.length]);
 
   // Keep playback UI state intact across periodic progress saves for the same media source.
   useEffect(() => {
@@ -101,6 +189,9 @@ export function VerticalFeedPlayer() {
     setBufferedPct(0);
     setIsPlaying(false);
     setIsRecovering(false);
+    setControlsVisible(true);
+    setMenuOpen(false);
+    clearHideTimer();
 
     if (recoveryAttemptedForIdRef.current !== media.id) {
       recoveryAttemptedForIdRef.current = null;
@@ -112,7 +203,32 @@ export function VerticalFeedPlayer() {
     ) {
       pendingSeekRef.current = media.last_position_secs;
     }
-  }, [sourceKey, media]);
+  }, [sourceKey, media, clearHideTimer]);
+
+  // Manage overlay auto-hide whenever playback, recovery, or menu states change.
+  useEffect(() => {
+    if (
+      viewMode === "embed" ||
+      !isPlaying ||
+      isRecovering ||
+      sessionLoading ||
+      menuOpen ||
+      isScrubbingRef.current
+    ) {
+      clearHideTimer();
+      setControlsVisible(true);
+      return;
+    }
+    scheduleHide(1800);
+  }, [
+    viewMode,
+    isPlaying,
+    isRecovering,
+    sessionLoading,
+    menuOpen,
+    clearHideTimer,
+    scheduleHide,
+  ]);
 
   useEffect(() => {
     if (videoRef.current) {
@@ -163,6 +279,117 @@ export function VerticalFeedPlayer() {
     };
   }, [media, saveVideoProgress]);
 
+  const loadCaptions = useCallback(
+    async (
+      videoId: string,
+      trackId: string | null,
+      notifyIfEmpty: boolean
+    ) => {
+      const reqId = ++captionReqRef.current;
+      setCaptionsLoading(true);
+      try {
+        const res = await api.getVideoCaptions(videoId, trackId);
+        if (reqId !== captionReqRef.current) return;
+        setCaptionTracks(res.available_tracks);
+        setSelectedCaptionTrackId(res.track?.id ?? null);
+        setCaptionCues(res.cues);
+        setCaptionsCheckedForId(videoId);
+        if (res.cues.length === 0 && notifyIfEmpty) {
+          pushToast("No closed captions available for this video.", "info");
+          setCaptionsEnabled(false);
+        }
+      } catch {
+        if (reqId !== captionReqRef.current) return;
+        setCaptionsCheckedForId(videoId);
+        if (notifyIfEmpty) {
+          pushToast("Could not load closed captions for this clip.", "warning");
+          setCaptionsEnabled(false);
+        }
+      } finally {
+        if (reqId === captionReqRef.current) {
+          setCaptionsLoading(false);
+        }
+      }
+    },
+    [pushToast, setCaptionsEnabled]
+  );
+
+  useEffect(() => {
+    if (
+      !media ||
+      !captionsEnabled ||
+      viewMode !== "direct" ||
+      captionsLoading ||
+      captionsCheckedForId === media.id
+    ) {
+      return;
+    }
+    void loadCaptions(media.id, selectedCaptionTrackId, false);
+  }, [
+    media,
+    captionsEnabled,
+    viewMode,
+    captionsLoading,
+    captionsCheckedForId,
+    selectedCaptionTrackId,
+    loadCaptions,
+  ]);
+
+  const handleToggleCaptions = useCallback(() => {
+    if (!media) return;
+    if (captionsCheckedForId === media.id && captionCues.length === 0) {
+      setCaptionsEnabled(false);
+      pushToast("No closed captions available for this video.", "info");
+      return;
+    }
+    const next = !captionsEnabled;
+    setCaptionsEnabled(next);
+    if (next && captionsCheckedForId !== media.id && !captionsLoading) {
+      void loadCaptions(media.id, selectedCaptionTrackId, true);
+    }
+  }, [
+    media,
+    captionsCheckedForId,
+    captionCues.length,
+    captionsEnabled,
+    captionsLoading,
+    selectedCaptionTrackId,
+    setCaptionsEnabled,
+    pushToast,
+    loadCaptions,
+  ]);
+
+  const handleSelectCaptionTrack = useCallback(
+    (trackId: string) => {
+      if (!media) return;
+      setSelectedCaptionTrackId(trackId);
+      if (!captionsEnabled) {
+        setCaptionsEnabled(true);
+      }
+      void loadCaptions(media.id, trackId, true);
+    },
+    [media, captionsEnabled, setCaptionsEnabled, loadCaptions]
+  );
+
+  const activeCaptionText = useMemo(() => {
+    if (!captionsEnabled || captionCues.length === 0) return null;
+    const active = captionCues.filter(
+      (cue) => currentTime >= cue.start_secs && currentTime <= cue.end_secs
+    );
+    if (active.length === 0) return null;
+    const seen = new Set<string>();
+    const lines: string[] = [];
+    for (const cue of active) {
+      const txt = cue.text.trim();
+      if (txt && !seen.has(txt)) {
+        seen.add(txt);
+        lines.push(txt);
+      }
+      if (lines.length >= 2) break;
+    }
+    return lines.length > 0 ? lines.join("\n") : null;
+  }, [captionsEnabled, captionCues, currentTime]);
+
   const togglePlayPause = useCallback(() => {
     const video = videoRef.current;
     if (!video) return;
@@ -174,6 +401,46 @@ export function VerticalFeedPlayer() {
       video.pause();
     }
   }, [pushToast]);
+
+  const handleVideoSurfaceClick = useCallback(
+    (_e: MouseEvent<HTMLVideoElement>) => {
+      if (menuOpen) {
+        setMenuOpen(false);
+        scheduleHide(2200);
+        return;
+      }
+      const video = videoRef.current;
+      if (!video) return;
+      if (video.paused) {
+        togglePlayPause();
+        scheduleHide(1500);
+        return;
+      }
+      if (!controlsVisible) {
+        revealControls(3000);
+      } else {
+        clearHideTimer();
+        setControlsVisible(false);
+        setMenuOpen(false);
+      }
+    },
+    [menuOpen, controlsVisible, togglePlayPause, revealControls, scheduleHide, clearHideTimer]
+  );
+
+  const handleDirectMouseMove = useCallback(
+    (e: PointerEvent<HTMLDivElement>) => {
+      if (e.pointerType !== "mouse") return;
+      if (!isPlaying || isRecovering || sessionLoading) return;
+      revealControls(2500);
+    },
+    [isPlaying, isRecovering, sessionLoading, revealControls]
+  );
+
+  const handleDirectMouseLeave = useCallback(() => {
+    if (isPlaying && !menuOpen && !isScrubbingRef.current) {
+      scheduleHide(300);
+    }
+  }, [isPlaying, menuOpen, scheduleHide]);
 
   const handleSeek = useCallback((nextSeconds: number) => {
     const video = videoRef.current;
@@ -254,9 +521,20 @@ export function VerticalFeedPlayer() {
         return;
       }
 
+      if (e.key === "Escape" && menuOpen) {
+        e.preventDefault();
+        setMenuOpen(false);
+        return;
+      }
+
       if (e.code === "Space") {
         e.preventDefault();
+        revealControls(2200);
         togglePlayPause();
+      } else if (e.key === "c" || e.key === "C") {
+        e.preventDefault();
+        revealControls(2400);
+        handleToggleCaptions();
       } else if (e.key === "j" || e.key === "J" || e.key === "ArrowDown") {
         e.preventDefault();
         void playNext();
@@ -265,12 +543,15 @@ export function VerticalFeedPlayer() {
         void playPrev();
       } else if (e.key === "m" || e.key === "M") {
         e.preventDefault();
+        revealControls(2000);
         setMuted(!muted);
       } else if (e.key === "ArrowLeft") {
         e.preventDefault();
+        revealControls(2200);
         handleSeek((videoRef.current?.currentTime ?? currentTime) - 5);
       } else if (e.key === "ArrowRight") {
         e.preventDefault();
+        revealControls(2200);
         handleSeek((videoRef.current?.currentTime ?? currentTime) + 5);
       }
     };
@@ -280,7 +561,10 @@ export function VerticalFeedPlayer() {
   }, [
     activeView,
     media,
+    menuOpen,
+    revealControls,
     togglePlayPause,
+    handleToggleCaptions,
     playNext,
     playPrev,
     setMuted,
@@ -353,6 +637,15 @@ export function VerticalFeedPlayer() {
     media.playback_mode === "local_cache" || media.is_cached_offline
       ? "LocalCache"
       : "DirectProxy";
+  const captionsUnavailable =
+    captionsCheckedForId === media.id && captionCues.length === 0;
+
+  const embedSrc =
+    media.platform === "youtube_shorts" &&
+    captionsEnabled &&
+    !media.embed_url.includes("cc_load_policy=")
+      ? `${media.embed_url}${media.embed_url.includes("?") ? "&" : "?"}cc_load_policy=1`
+      : media.embed_url;
 
   const handleVideoError = () => {
     if (viewMode !== "direct") return;
@@ -425,12 +718,16 @@ export function VerticalFeedPlayer() {
 
   const handlePause = () => {
     setIsPlaying(false);
+    setControlsVisible(true);
+    clearHideTimer();
     const pos = videoRef.current?.currentTime ?? currentTime;
     void saveVideoProgress(media.id, pos, false);
   };
 
   const handleEnded = () => {
     setIsPlaying(false);
+    setControlsVisible(true);
+    clearHideTimer();
     const endPos = videoRef.current?.duration ?? duration;
     void saveVideoProgress(media.id, endPos, true);
     if (autoAdvance && hasNextInQueue) {
@@ -483,6 +780,8 @@ export function VerticalFeedPlayer() {
         <div
           onTouchStart={handleTouchStart}
           onTouchEnd={handleTouchEnd}
+          onPointerMove={isEmbedMode ? undefined : handleDirectMouseMove}
+          onMouseLeave={isEmbedMode ? undefined : handleDirectMouseLeave}
           className={`relative w-full max-w-[400px] overflow-hidden rounded-2xl border border-white/[0.1] bg-black ${
             isEmbedMode ? "" : "aspect-[9/16]"
           }`}
@@ -493,7 +792,7 @@ export function VerticalFeedPlayer() {
                 <div className="flex min-w-0 items-center gap-1.5">
                   <PlatformTag platform={media.platform} />
                   <span className="rounded-md border border-white/[0.1] bg-black px-2 py-0.5 font-mono text-[10px] font-medium text-slate-300">
-                    EmbedFallback
+                    Embed
                   </span>
                 </div>
                 <div className="flex items-center gap-1.5">
@@ -532,8 +831,8 @@ export function VerticalFeedPlayer() {
                 }
               >
                 <iframe
-                  key={media.embed_url}
-                  src={media.embed_url}
+                  key={embedSrc}
+                  src={embedSrc}
                   title={media.title}
                   allow="autoplay; encrypted-media; fullscreen; picture-in-picture"
                   allowFullScreen
@@ -570,9 +869,15 @@ export function VerticalFeedPlayer() {
                 loop={!autoAdvance || !hasNextInQueue}
                 playsInline
                 preload="auto"
-                onClick={togglePlayPause}
-                onPlay={() => setIsPlaying(true)}
-                onPlaying={() => setIsPlaying(true)}
+                onClick={handleVideoSurfaceClick}
+                onPlay={() => {
+                  setIsPlaying(true);
+                  scheduleHide(1800);
+                }}
+                onPlaying={() => {
+                  setIsPlaying(true);
+                  scheduleHide(1800);
+                }}
                 onPause={handlePause}
                 onEnded={handleEnded}
                 onTimeUpdate={handleTimeUpdate}
@@ -588,6 +893,8 @@ export function VerticalFeedPlayer() {
                 isPlaying={isPlaying}
                 isRecovering={isRecovering}
                 sessionLoading={sessionLoading}
+                controlsVisible={controlsVisible}
+                menuOpen={menuOpen}
                 currentTime={currentTime}
                 duration={duration}
                 bufferedPct={bufferedPct}
@@ -596,6 +903,12 @@ export function VerticalFeedPlayer() {
                 playbackSpeed={playbackSpeed}
                 muted={muted}
                 volume={volume}
+                captionsEnabled={captionsEnabled}
+                captionsLoading={captionsLoading}
+                captionsUnavailable={captionsUnavailable}
+                captionTracks={captionTracks}
+                selectedCaptionTrackId={selectedCaptionTrackId}
+                activeCaptionText={activeCaptionText}
                 onTogglePlayPause={togglePlayPause}
                 onSeek={handleSeek}
                 onToggleAutoAdvance={() => setAutoAdvance(!autoAdvance)}
@@ -605,6 +918,22 @@ export function VerticalFeedPlayer() {
                   setVolume(nextVol);
                   if (nextVol > 0 && muted) setMuted(false);
                 }}
+                onToggleMenu={() => setMenuOpen((open) => !open)}
+                onCloseMenu={() => setMenuOpen(false)}
+                onUserActivity={() => revealControls(2600)}
+                onScrubStart={() => {
+                  isScrubbingRef.current = true;
+                  clearHideTimer();
+                  setControlsVisible(true);
+                }}
+                onScrubEnd={() => {
+                  isScrubbingRef.current = false;
+                  if (isPlaying) {
+                    scheduleHide(2200);
+                  }
+                }}
+                onToggleCaptions={handleToggleCaptions}
+                onSelectCaptionTrack={handleSelectCaptionTrack}
                 onRetryDirect={() => {
                   recoveryAttemptedForIdRef.current = null;
                   void triggerReResolve(

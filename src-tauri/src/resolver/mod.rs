@@ -1,3 +1,4 @@
+pub mod captions;
 pub mod facebook;
 pub mod instagram;
 pub mod tiktok;
@@ -15,9 +16,12 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::models::{
-    Platform, PlaybackMode, ResolveDiagnostics, ResolvedMedia, ResolverError,
+    CaptionCue, CaptionTrackInfo, Platform, PlaybackMode, ResolveDiagnostics, ResolvedMedia,
+    ResolverError, VideoCaptionsResponse,
 };
 use crate::proxy::StreamProxyState;
+
+use self::captions::{fetch_and_parse_captions, select_preferred_track, ExtractedSubtitle};
 
 use self::facebook::FacebookExtractor;
 use self::instagram::InstagramExtractor;
@@ -43,6 +47,7 @@ pub struct ExtractedVideo {
     pub duration_secs: Option<f64>,
     pub direct_stream: Option<ExtractedStream>,
     pub embed_url: String,
+    pub subtitle_tracks: Vec<ExtractedSubtitle>,
     pub diagnostics: ResolveDiagnostics,
 }
 
@@ -67,6 +72,8 @@ pub struct LinkResolver {
     proxy: StreamProxyState,
     records: Arc<RwLock<HashMap<String, ResolvedMedia>>>,
     streams: Arc<RwLock<HashMap<String, ExtractedStream>>>,
+    subtitles: Arc<RwLock<HashMap<String, Vec<ExtractedSubtitle>>>>,
+    caption_cache: Arc<RwLock<HashMap<String, Vec<CaptionCue>>>>,
     extractors: HashMap<Platform, Box<dyn PlatformExtractor>>,
 }
 
@@ -82,6 +89,8 @@ impl LinkResolver {
             proxy,
             records: Arc::new(RwLock::new(HashMap::new())),
             streams: Arc::new(RwLock::new(HashMap::new())),
+            subtitles: Arc::new(RwLock::new(HashMap::new())),
+            caption_cache: Arc::new(RwLock::new(HashMap::new())),
             extractors,
         }
     }
@@ -95,6 +104,99 @@ impl LinkResolver {
             .read()
             .ok()
             .and_then(|guard| guard.get(canonical_url).cloned())
+    }
+
+    pub fn get_caption_tracks_for_canonical(&self, canonical_url: &str) -> Vec<CaptionTrackInfo> {
+        self.subtitles
+            .read()
+            .ok()
+            .and_then(|guard| {
+                guard
+                    .get(canonical_url)
+                    .map(|tracks| tracks.iter().map(ExtractedSubtitle::to_info).collect())
+            })
+            .unwrap_or_default()
+    }
+
+    pub async fn get_video_captions(
+        &self,
+        platform: Option<Platform>,
+        canonical_url: &str,
+        track_id: Option<&str>,
+    ) -> Result<VideoCaptionsResponse, ResolverError> {
+        let mut tracks = self
+            .subtitles
+            .read()
+            .ok()
+            .and_then(|guard| guard.get(canonical_url).cloned())
+            .unwrap_or_default();
+
+        if tracks.is_empty() {
+            let parsed = Url::parse(canonical_url)
+                .map_err(|e| ResolverError::InvalidInput(format!("{canonical_url}: {e}")))?;
+            let resolved_platform = platform
+                .or_else(|| detect_platform(&parsed))
+                .ok_or_else(|| ResolverError::UnsupportedPlatform(canonical_url.to_string()))?;
+
+            if let Some(extractor) = self.extractors.get(&resolved_platform) {
+                let cookie_jar = Arc::new(Jar::default());
+                let redirect_trail = Arc::new(Mutex::new(Vec::new()));
+                let client =
+                    build_http_client(Some(cookie_jar.clone()), Some(redirect_trail.clone()))?;
+                let ctx = ResolveContext {
+                    original_url: canonical_url,
+                    parsed_url: &parsed,
+                    client: &client,
+                    cookie_jar: &cookie_jar,
+                    redirect_trail: &redirect_trail,
+                };
+                let extracted = extractor.extract(&ctx).await?;
+                tracks = extracted.subtitle_tracks.clone();
+                if let Ok(mut guard) = self.subtitles.write() {
+                    guard.insert(canonical_url.to_string(), tracks.clone());
+                    if extracted.canonical_url != canonical_url {
+                        guard.insert(extracted.canonical_url.clone(), tracks.clone());
+                    }
+                }
+            }
+        }
+
+        let available_tracks: Vec<CaptionTrackInfo> =
+            tracks.iter().map(ExtractedSubtitle::to_info).collect();
+
+        let Some(selected) = select_preferred_track(&tracks, track_id) else {
+            return Ok(VideoCaptionsResponse {
+                track: None,
+                cues: Vec::new(),
+                available_tracks,
+            });
+        };
+
+        let cache_key = format!("{canonical_url}::{}", selected.id);
+        if let Some(cached) = self
+            .caption_cache
+            .read()
+            .ok()
+            .and_then(|guard| guard.get(&cache_key).cloned())
+        {
+            return Ok(VideoCaptionsResponse {
+                track: Some(selected.to_info()),
+                cues: cached,
+                available_tracks,
+            });
+        }
+
+        let client = build_http_client(None, None)?;
+        let cues = fetch_and_parse_captions(&client, selected).await?;
+        if let Ok(mut guard) = self.caption_cache.write() {
+            guard.insert(cache_key, cues.clone());
+        }
+
+        Ok(VideoCaptionsResponse {
+            track: Some(selected.to_info()),
+            cues,
+            available_tracks,
+        })
     }
 
     pub fn get_recorded_media(&self, id: &str) -> Option<ResolvedMedia> {
@@ -231,6 +333,18 @@ impl LinkResolver {
         };
 
         let extracted = extractor.extract(&ctx).await?;
+        let subtitle_tracks = extracted.subtitle_tracks.clone();
+        if let Ok(mut guard) = self.subtitles.write() {
+            guard.insert(extracted.canonical_url.clone(), subtitle_tracks.clone());
+            if extracted.canonical_url != original_url {
+                guard.insert(original_url.to_string(), subtitle_tracks.clone());
+            }
+        }
+        let caption_tracks: Vec<CaptionTrackInfo> = subtitle_tracks
+            .iter()
+            .map(ExtractedSubtitle::to_info)
+            .collect();
+
         let mut diagnostics = extracted.diagnostics;
         diagnostics.direct_stream_found = extracted.direct_stream.is_some();
 
@@ -274,6 +388,7 @@ impl LinkResolver {
             last_position_secs: 0.0,
             collection_ids: Vec::new(),
             already_in_library: false,
+            caption_tracks,
             diagnostics,
         };
 

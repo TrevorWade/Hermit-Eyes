@@ -16,6 +16,25 @@ export interface ResolveDiagnostics {
   direct_stream_found: boolean;
 }
 
+export interface CaptionTrackInfo {
+  id: string;
+  language: string;
+  label: string;
+  is_auto_generated: boolean;
+}
+
+export interface CaptionCue {
+  start_secs: number;
+  end_secs: number;
+  text: string;
+}
+
+export interface VideoCaptionsResponse {
+  track: CaptionTrackInfo | null;
+  cues: CaptionCue[];
+  available_tracks: CaptionTrackInfo[];
+}
+
 export interface ResolvedMedia {
   id: string;
   platform: Platform;
@@ -41,6 +60,7 @@ export interface ResolvedMedia {
   last_position_secs: number;
   collection_ids: string[];
   already_in_library?: boolean;
+  caption_tracks?: CaptionTrackInfo[];
   diagnostics: ResolveDiagnostics;
 }
 

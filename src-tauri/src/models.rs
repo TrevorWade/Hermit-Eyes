@@ -63,6 +63,28 @@ pub struct ResolveDiagnostics {
     pub direct_stream_found: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaptionTrackInfo {
+    pub id: String,
+    pub language: String,
+    pub label: String,
+    pub is_auto_generated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CaptionCue {
+    pub start_secs: f64,
+    pub end_secs: f64,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct VideoCaptionsResponse {
+    pub track: Option<CaptionTrackInfo>,
+    pub cues: Vec<CaptionCue>,
+    pub available_tracks: Vec<CaptionTrackInfo>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResolvedMedia {
     pub id: String,
@@ -90,6 +112,8 @@ pub struct ResolvedMedia {
     pub collection_ids: Vec<String>,
     #[serde(default)]
     pub already_in_library: bool,
+    #[serde(default)]
+    pub caption_tracks: Vec<CaptionTrackInfo>,
     pub diagnostics: ResolveDiagnostics,
 }
 

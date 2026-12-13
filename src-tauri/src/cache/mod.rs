@@ -711,6 +711,7 @@ pub fn video_record_to_resolved_media(
         last_position_secs: record.last_position_secs,
         collection_ids: record.collection_ids,
         already_in_library: false,
+        caption_tracks: Vec::new(),
         diagnostics: diag,
     }
 }

@@ -9,6 +9,7 @@ use serde_json::Value;
 use url::Url;
 
 use crate::models::{Platform, ResolveDiagnostics, ResolverError};
+use crate::resolver::captions::ExtractedSubtitle;
 use crate::resolver::url_utils::{
     collect_cookies_for_url, default_browser_headers, encode_url_component, extract_og_meta,
     follow_redirects_with_body, unescape_json_url, DESKTOP_CHROME_UA,
@@ -26,6 +27,7 @@ pub(crate) struct TikTokParsed {
     pub duration_secs: Option<f64>,
     pub video_url: Option<String>,
     pub video_id: Option<String>,
+    pub subtitle_tracks: Vec<ExtractedSubtitle>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -149,6 +151,23 @@ impl PlatformExtractor for TikTokExtractor {
                 notes.push("no direct playAddr in HTML; using TikTok player/v1 embed fallback".to_string());
             }
 
+            let subtitle_tracks = parsed
+                .subtitle_tracks
+                .into_iter()
+                .map(|mut t| {
+                    let mut sub_headers = vec![
+                        ("User-Agent".to_string(), DESKTOP_CHROME_UA.to_string()),
+                        ("Referer".to_string(), "https://www.tiktok.com/".to_string()),
+                        ("Origin".to_string(), "https://www.tiktok.com".to_string()),
+                    ];
+                    if let Some(cookies) = collect_cookies_for_url(ctx.cookie_jar, &t.url) {
+                        sub_headers.push(("Cookie".to_string(), cookies));
+                    }
+                    t.headers = sub_headers;
+                    t
+                })
+                .collect();
+
             Ok(ExtractedVideo {
                 canonical_url,
                 platform_video_id: video_id,
@@ -159,6 +178,7 @@ impl PlatformExtractor for TikTokExtractor {
                 duration_secs: parsed.duration_secs,
                 direct_stream,
                 embed_url,
+                subtitle_tracks,
                 diagnostics: ResolveDiagnostics {
                     redirect_chain,
                     extractor_notes: notes,
@@ -294,6 +314,102 @@ fn populate_from_item_struct(item: &Value, out: &mut TikTokParsed) {
             .map(unescape_json_url);
 
         out.video_url = extract_play_addr_from_video_obj(video);
+        extract_tiktok_subtitles(video, &mut out.subtitle_tracks);
+    }
+}
+
+fn push_tiktok_subtitle_candidate(
+    tracks: &mut Vec<ExtractedSubtitle>,
+    url_raw: &str,
+    language: &str,
+    is_auto_generated: bool,
+) {
+    let url = unescape_json_url(url_raw);
+    if !url.starts_with("http") || tracks.iter().any(|t| t.url == url) {
+        return;
+    }
+    let clean_lang = if language.trim().is_empty() {
+        "und".to_string()
+    } else {
+        language.trim().to_string()
+    };
+    let idx = tracks.len();
+    tracks.push(ExtractedSubtitle {
+        id: format!("tt-{idx}-{clean_lang}"),
+        url,
+        language: clean_lang.clone(),
+        label: if is_auto_generated {
+            format!("{clean_lang} (auto)")
+        } else {
+            clean_lang
+        },
+        is_auto_generated,
+        headers: Vec::new(),
+    });
+}
+
+fn extract_tiktok_subtitles(video: &Value, tracks: &mut Vec<ExtractedSubtitle>) {
+    if let Some(infos) = video.get("subtitleInfos").and_then(|v| v.as_array()) {
+        for item in infos {
+            let fmt = item
+                .get("Format")
+                .or_else(|| item.get("format"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if !fmt.is_empty() && !matches!(fmt.as_str(), "webvtt" | "vtt" | "srt") {
+                continue;
+            }
+            let Some(url) = item
+                .get("Url")
+                .or_else(|| item.get("url"))
+                .and_then(|v| v.as_str())
+            else {
+                continue;
+            };
+            let lang = item
+                .get("LanguageCodeName")
+                .or_else(|| item.get("language"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("und");
+            let source = item
+                .get("Source")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_ascii_uppercase();
+            let is_auto = source == "ASR" || source == "MT";
+            push_tiktok_subtitle_candidate(tracks, url, lang, is_auto);
+        }
+    }
+
+    if let Some(captions) = video
+        .get("claInfo")
+        .and_then(|c| c.get("captionInfos"))
+        .and_then(|v| v.as_array())
+    {
+        for item in captions {
+            let fmt = item
+                .get("captionFormat")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if !fmt.is_empty() && !matches!(fmt.as_str(), "webvtt" | "vtt" | "srt") {
+                continue;
+            }
+            let Some(url) = item.get("url").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let lang = item
+                .get("language")
+                .or_else(|| item.get("lang"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("und");
+            let is_auto = item
+                .get("isAutoGen")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            push_tiktok_subtitle_candidate(tracks, url, lang, is_auto);
+        }
     }
 }
 
@@ -382,7 +498,15 @@ mod tests {
                         "video": {
                           "duration": 18,
                           "originCover": "https:\/\/p16-sign.tiktokcdn.com\/cover.jpg",
-                          "playAddr": "https:\/\/v16-webapp-prime.tiktok.com\/video\/tos\/video.mp4?expire=1735000000"
+                          "playAddr": "https:\/\/v16-webapp-prime.tiktok.com\/video\/tos\/video.mp4?expire=1735000000",
+                          "subtitleInfos": [
+                            {
+                              "LanguageCodeName": "eng-US",
+                              "Format": "webvtt",
+                              "Source": "ASR",
+                              "Url": "https:\/\/v16-webapp.tiktokcdn.com\/subtitles\/en.vtt"
+                            }
+                          ]
                         }
                       }
                     }
@@ -407,6 +531,13 @@ mod tests {
         assert_eq!(
             parsed.video_url.as_deref(),
             Some("https://v16-webapp-prime.tiktok.com/video/tos/video.mp4?expire=1735000000")
+        );
+        assert_eq!(parsed.subtitle_tracks.len(), 1);
+        assert_eq!(parsed.subtitle_tracks[0].language, "eng-US");
+        assert!(parsed.subtitle_tracks[0].is_auto_generated);
+        assert_eq!(
+            parsed.subtitle_tracks[0].url,
+            "https://v16-webapp.tiktokcdn.com/subtitles/en.vtt"
         );
     }
 }

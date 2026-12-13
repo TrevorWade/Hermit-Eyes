@@ -36,6 +36,29 @@ const DEFAULT_SETTINGS: AppSettings = {
   clipboard_auto_detect: true,
 };
 
+const CAPTIONS_PREF_KEY = "hermit-eyes:captions-enabled";
+
+function readCaptionsPreference(): boolean {
+  try {
+    return (
+      typeof window !== "undefined" &&
+      window.localStorage?.getItem(CAPTIONS_PREF_KEY) === "true"
+    );
+  } catch {
+    return false;
+  }
+}
+
+function writeCaptionsPreference(enabled: boolean): void {
+  try {
+    if (typeof window !== "undefined") {
+      window.localStorage?.setItem(CAPTIONS_PREF_KEY, enabled ? "true" : "false");
+    }
+  } catch {
+    // Ignore storage quota or restricted WebView errors.
+  }
+}
+
 export type ResolveErrorCategory =
   | "invalid"
   | "offline"
@@ -139,6 +162,7 @@ interface AppState {
   playbackSpeed: number;
   volume: number;
   muted: boolean;
+  captionsEnabled: boolean;
 
   setActiveView: (view: AppView) => void;
   setSidebarCollapsed: (collapsed: boolean) => void;
@@ -155,6 +179,7 @@ interface AppState {
   setPlaybackSpeed: (speed: number) => void;
   setVolume: (volume: number) => void;
   setMuted: (muted: boolean) => void;
+  setCaptionsEnabled: (enabled: boolean) => void;
   setActiveMedia: (media: ResolvedMedia | null) => void;
 
   pushToast: (message: string, tone?: ToastTone) => void;
@@ -247,6 +272,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   playbackSpeed: 1,
   volume: 1,
   muted: false,
+  captionsEnabled: readCaptionsPreference(),
 
   setActiveView: (activeView) => set({ activeView }),
   setSidebarCollapsed: (sidebarCollapsed) => set({ sidebarCollapsed }),
@@ -264,6 +290,10 @@ export const useAppStore = create<AppState>((set, get) => ({
   setPlaybackSpeed: (playbackSpeed) => set({ playbackSpeed }),
   setVolume: (volume) => set({ volume }),
   setMuted: (muted) => set({ muted }),
+  setCaptionsEnabled: (captionsEnabled) => {
+    writeCaptionsPreference(captionsEnabled);
+    set({ captionsEnabled });
+  },
   setActiveMedia: (activeMedia) => set({ activeMedia }),
 
   pushToast: (message, tone = "info") => {

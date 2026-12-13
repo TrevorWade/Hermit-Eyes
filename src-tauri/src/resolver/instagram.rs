@@ -8,6 +8,7 @@ use serde_json::Value;
 use url::Url;
 
 use crate::models::{Platform, ResolveDiagnostics, ResolverError};
+use crate::resolver::captions::ExtractedSubtitle;
 use crate::resolver::url_utils::{
     default_browser_headers, extract_og_meta, follow_redirects_with_body, unescape_json_url,
     DESKTOP_CHROME_UA,
@@ -22,6 +23,7 @@ pub(crate) struct InstagramParsed {
     pub author_handle: Option<String>,
     pub thumbnail_url: Option<String>,
     pub video_url: Option<String>,
+    pub subtitle_tracks: Vec<ExtractedSubtitle>,
 }
 
 impl PlatformExtractor for InstagramExtractor {
@@ -101,6 +103,10 @@ impl PlatformExtractor for InstagramExtractor {
                     if parsed.author_handle.is_none() {
                         parsed.author_handle = page_parsed.author_handle;
                     }
+                    if parsed.subtitle_tracks.is_empty() && !page_parsed.subtitle_tracks.is_empty()
+                    {
+                        parsed.subtitle_tracks = page_parsed.subtitle_tracks;
+                    }
                 }
             }
 
@@ -140,6 +146,18 @@ impl PlatformExtractor for InstagramExtractor {
                 notes.push("no direct video_url in embed payload; using Instagram /embed/ fallback".to_string());
             }
 
+            let subtitle_tracks = parsed
+                .subtitle_tracks
+                .into_iter()
+                .map(|mut t| {
+                    t.headers = vec![
+                        ("User-Agent".to_string(), DESKTOP_CHROME_UA.to_string()),
+                        ("Referer".to_string(), "https://www.instagram.com/".to_string()),
+                    ];
+                    t
+                })
+                .collect();
+
             Ok(ExtractedVideo {
                 canonical_url,
                 platform_video_id: code,
@@ -150,6 +168,7 @@ impl PlatformExtractor for InstagramExtractor {
                 duration_secs: None,
                 direct_stream,
                 embed_url,
+                subtitle_tracks,
                 diagnostics: ResolveDiagnostics {
                     redirect_chain,
                     extractor_notes: notes,
@@ -378,7 +397,51 @@ pub(crate) fn parse_instagram_embed_html(html: &str) -> InstagramParsed {
         out.title = og.description.or(og.title);
     }
 
+    if out.subtitle_tracks.is_empty() {
+        let subtitle_patterns = [
+            r#""video_subtitles_uri"\s*:\s*"((?:[^"\\]|\\.)+)""#,
+            r#"\\"video_subtitles_uri\\"\s*:\s*\\"((?:[^"\\]|\\\\|\\[^"])+)\\""#,
+        ];
+        for pat in subtitle_patterns {
+            if let Ok(re) = Regex::new(pat) {
+                for cap in re.captures_iter(html) {
+                    if let Some(m) = cap.get(1) {
+                        push_instagram_subtitle(&mut out.subtitle_tracks, m.as_str());
+                    }
+                }
+            }
+        }
+    }
+
+    if out.subtitle_tracks.is_empty() {
+        if let Ok(re_dash) = Regex::new(
+            r#"(?is)<AdaptationSet\b[^>]*contentType\s*=\s*(?:\\?["'])text(?:\\?["'])[^>]*>.*?<BaseURL>(.*?)</BaseURL>"#,
+        ) {
+            for cap in re_dash.captures_iter(html) {
+                if let Some(m) = cap.get(1) {
+                    push_instagram_subtitle(&mut out.subtitle_tracks, m.as_str());
+                }
+            }
+        }
+    }
+
     out
+}
+
+fn push_instagram_subtitle(tracks: &mut Vec<ExtractedSubtitle>, raw_url: &str) {
+    let clean = unescape_json_url(raw_url).replace("&amp;", "&");
+    if !clean.starts_with("http") || tracks.iter().any(|t| t.url == clean) {
+        return;
+    }
+    let idx = tracks.len();
+    tracks.push(ExtractedSubtitle {
+        id: format!("ig-{idx}-captions"),
+        url: clean,
+        language: "und".to_string(),
+        label: "Captions".to_string(),
+        is_auto_generated: false,
+        headers: Vec::new(),
+    });
 }
 
 fn extract_from_json_value(val: &Value, out: &mut InstagramParsed, depth: usize) {
@@ -387,6 +450,9 @@ fn extract_from_json_value(val: &Value, out: &mut InstagramParsed, depth: usize)
     }
     match val {
         Value::Object(map) => {
+            if let Some(sub_uri) = map.get("video_subtitles_uri").and_then(|s| s.as_str()) {
+                push_instagram_subtitle(&mut out.subtitle_tracks, sub_uri);
+            }
             if out.video_url.is_none() {
                 if let Some(v) = map.get("video_url").and_then(|s| s.as_str()) {
                     let clean = unescape_json_url(v);
@@ -394,6 +460,9 @@ fn extract_from_json_value(val: &Value, out: &mut InstagramParsed, depth: usize)
                         out.video_url = Some(clean);
                     }
                 }
+            }
+            if let Some(sub_uri) = map.get("video_subtitles_uri").and_then(|s| s.as_str()) {
+                push_instagram_subtitle(&mut out.subtitle_tracks, sub_uri);
             }
             if out.video_url.is_none() {
                 if let Some(arr) = map.get("video_versions").and_then(|v| v.as_array()) {
@@ -558,6 +627,7 @@ mod tests {
                             "data": {
                               "xdt_shortcode_media": {
                                 "video_url": "https:\/\/scontent.cdninstagram.com\/v\/sjs.mp4?oe=aaa\u0026oh=bbb",
+                                "video_subtitles_uri": "https:\/\/scontent.cdninstagram.com\/v\/sub.srt?oe=ccc\u0026oh=ddd",
                                 "display_url": "https:\/\/scontent.cdninstagram.com\/v\/sjs.jpg",
                                 "owner": { "username": "forwardtilt" },
                                 "edge_media_to_caption": {
@@ -589,6 +659,11 @@ mod tests {
         assert_eq!(
             parsed.video_url.as_deref(),
             Some("https://scontent.cdninstagram.com/v/sjs.mp4?oe=aaa&oh=bbb")
+        );
+        assert_eq!(parsed.subtitle_tracks.len(), 1);
+        assert_eq!(
+            parsed.subtitle_tracks[0].url,
+            "https://scontent.cdninstagram.com/v/sub.srt?oe=ccc&oh=ddd"
         );
     }
 

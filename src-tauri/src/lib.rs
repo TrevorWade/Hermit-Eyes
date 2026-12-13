@@ -16,8 +16,8 @@ use crate::cache::{video_record_to_resolved_media, CacheManager};
 use crate::db::{Database, UpsertVideoInput};
 use crate::models::{
     AppSettings, AppSettingsPatch, CacheStats, ClearCacheResult, Collection, CollectionSummary,
-    Platform, PlaybackMode, ResolveDiagnostics, ResolvedMedia, ResolverError, VideoListFilter,
-    VideoRecord, VideoSort, WatchHistoryEntry,
+    Platform, PlaybackMode, ResolveDiagnostics, ResolvedMedia, ResolverError,
+    VideoCaptionsResponse, VideoListFilter, VideoRecord, VideoSort, WatchHistoryEntry,
 };
 use crate::proxy::{handle_protocol_request, StreamProxyState, STREAM_SCHEME};
 use crate::resolver::url_utils::extract_first_url;
@@ -224,7 +224,10 @@ fn merge_saved_record_into_resolved(
 
     if local_ready {
         let _ = db.touch_video_accessed(&saved.id, Utc::now().timestamp());
-        return video_record_to_resolved_media(saved, proxy, Some(resolved.diagnostics.clone()));
+        let mut media =
+            video_record_to_resolved_media(saved, proxy, Some(resolved.diagnostics.clone()));
+        media.caption_tracks = resolved.caption_tracks.clone();
+        return media;
     }
 
     resolved.id = saved.id;
@@ -302,8 +305,11 @@ async fn get_playback_session(
 
     if local_ready {
         let _ = db.touch_video_accessed(&record.id, Utc::now().timestamp());
-        let media = video_record_to_resolved_media(record, &proxy, resolver.get_diagnostics(&video_id));
+        let mut media =
+            video_record_to_resolved_media(record, &proxy, resolver.get_diagnostics(&video_id));
         if media.playback_mode == PlaybackMode::LocalCache {
+            media.caption_tracks =
+                resolver.get_caption_tracks_for_canonical(&media.canonical_url);
             return Ok(media);
         }
     }
@@ -317,6 +323,28 @@ fn get_resolver_diagnostics(
     resolver: State<'_, LinkResolver>,
 ) -> Option<ResolveDiagnostics> {
     resolver.get_diagnostics(&id)
+}
+
+#[tauri::command]
+async fn get_video_captions(
+    video_id: String,
+    track_id: Option<String>,
+    resolver: State<'_, LinkResolver>,
+    db: State<'_, Database>,
+) -> Result<VideoCaptionsResponse, String> {
+    let record = db.get_video(&video_id).map_err(|err| err.to_string())?;
+    let (platform, canonical_url) = if let Some(rec) = record {
+        (Some(rec.platform), rec.canonical_url)
+    } else if let Some(mem) = resolver.get_recorded_media(&video_id) {
+        (Some(mem.platform), mem.canonical_url)
+    } else {
+        return Err(format!("Video not found: {video_id}"));
+    };
+
+    resolver
+        .get_video_captions(platform, &canonical_url, track_id.as_deref())
+        .await
+        .map_err(|err| err.to_string())
 }
 
 #[tauri::command]
@@ -593,6 +621,7 @@ pub fn run() {
             re_resolve_video,
             get_playback_session,
             get_resolver_diagnostics,
+            get_video_captions,
             list_videos,
             get_video,
             search_videos_fts,

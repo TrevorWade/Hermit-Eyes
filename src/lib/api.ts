@@ -8,6 +8,7 @@ import type {
   CollectionSummary,
   Platform,
   ResolvedMedia,
+  VideoCaptionsResponse,
   VideoListFilter,
   VideoRecord,
   VideoSort,
@@ -33,6 +34,12 @@ export const api = {
 
   getPlaybackSession: (videoId: string) =>
     invoke<ResolvedMedia>("get_playback_session", { videoId }),
+
+  getVideoCaptions: (videoId: string, trackId?: string | null) =>
+    invoke<VideoCaptionsResponse>("get_video_captions", {
+      videoId,
+      trackId: trackId ?? null,
+    }),
 
   listVideos: (
     filter: VideoListFilter | null,

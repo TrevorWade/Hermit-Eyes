@@ -6,6 +6,7 @@ use reqwest::header::{HeaderName, HeaderValue, REFERER};
 use url::Url;
 
 use crate::models::{Platform, ResolveDiagnostics, ResolverError};
+use crate::resolver::captions::ExtractedSubtitle;
 use crate::resolver::url_utils::{
     default_browser_headers, encode_url_component, extract_og_meta, follow_redirects_with_body,
     unescape_json_url, DESKTOP_CHROME_UA,
@@ -22,6 +23,7 @@ pub(crate) struct FacebookParsed {
     pub duration_secs: Option<f64>,
     pub video_url: Option<String>,
     pub video_id: Option<String>,
+    pub subtitle_tracks: Vec<ExtractedSubtitle>,
 }
 
 impl PlatformExtractor for FacebookExtractor {
@@ -108,6 +110,18 @@ impl PlatformExtractor for FacebookExtractor {
                 notes.push("no browser_native_*_url in HTML; using Facebook plugins/video.php embed fallback".to_string());
             }
 
+            let subtitle_tracks = parsed
+                .subtitle_tracks
+                .into_iter()
+                .map(|mut t| {
+                    t.headers = vec![
+                        ("User-Agent".to_string(), DESKTOP_CHROME_UA.to_string()),
+                        ("Referer".to_string(), "https://www.facebook.com/".to_string()),
+                    ];
+                    t
+                })
+                .collect();
+
             Ok(ExtractedVideo {
                 canonical_url,
                 platform_video_id: video_id,
@@ -118,6 +132,7 @@ impl PlatformExtractor for FacebookExtractor {
                 duration_secs: parsed.duration_secs,
                 direct_stream,
                 embed_url,
+                subtitle_tracks,
                 diagnostics: ResolveDiagnostics {
                     redirect_chain,
                     extractor_notes: notes,
@@ -207,6 +222,35 @@ pub(crate) fn parse_facebook_html(html: &str) -> FacebookParsed {
         }
     }
 
+    let caption_patterns = [
+        r#""captions_url"\s*:\s*"([^"]+)""#,
+        r#""subtitle_url"\s*:\s*"([^"]+)""#,
+        r#""subtitles_url"\s*:\s*"([^"]+)""#,
+        r#""caption_url"\s*:\s*"([^"]+)""#,
+    ];
+    for pat in caption_patterns {
+        if let Ok(re) = Regex::new(pat) {
+            for cap in re.captures_iter(html) {
+                if let Some(m) = cap.get(1) {
+                    let clean = unescape_json_url(m.as_str()).replace("&amp;", "&");
+                    if clean.starts_with("http")
+                        && !out.subtitle_tracks.iter().any(|t| t.url == clean)
+                    {
+                        let idx = out.subtitle_tracks.len();
+                        out.subtitle_tracks.push(ExtractedSubtitle {
+                            id: format!("fb-{idx}-captions"),
+                            url: clean,
+                            language: "und".to_string(),
+                            label: "Captions".to_string(),
+                            is_auto_generated: false,
+                            headers: Vec::new(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
     out.thumbnail_url = og.image;
     out.title = og.title.or(og.description);
     out
@@ -236,7 +280,7 @@ mod tests {
           </head>
           <body>
             <script>
-              {"video_id":"123456789012345","playable_duration_in_ms":15400,"owner":{"name":"Hermit Visuals"},"browser_native_sd_url":"https:\/\/video.xx.fbcdn.net\/sd.mp4","browser_native_hd_url":"https:\/\/video.xx.fbcdn.net\/hd.mp4?oe=123\u0026efg=456"}
+              {"video_id":"123456789012345","playable_duration_in_ms":15400,"owner":{"name":"Hermit Visuals"},"captions_url":"https:\/\/video.xx.fbcdn.net\/sub.srt?oe=123\u0026efg=456","browser_native_sd_url":"https:\/\/video.xx.fbcdn.net\/sd.mp4","browser_native_hd_url":"https:\/\/video.xx.fbcdn.net\/hd.mp4?oe=123\u0026efg=456"}
             </script>
           </body>
         </html>
@@ -254,6 +298,11 @@ mod tests {
         assert_eq!(
             parsed.video_url.as_deref(),
             Some("https://video.xx.fbcdn.net/hd.mp4?oe=123&efg=456")
+        );
+        assert_eq!(parsed.subtitle_tracks.len(), 1);
+        assert_eq!(
+            parsed.subtitle_tracks[0].url,
+            "https://video.xx.fbcdn.net/sub.srt?oe=123&efg=456"
         );
     }
 }
