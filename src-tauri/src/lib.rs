@@ -16,10 +16,11 @@ use crate::cache::{video_record_to_resolved_media, CacheManager};
 use crate::db::{Database, UpsertVideoInput};
 use crate::models::{
     AppSettings, AppSettingsPatch, CacheStats, ClearCacheResult, Collection, CollectionSummary,
-    Platform, PlaybackMode, ResolveDiagnostics, ResolvedMedia, VideoListFilter, VideoRecord,
-    VideoSort, WatchHistoryEntry,
+    Platform, PlaybackMode, ResolveDiagnostics, ResolvedMedia, ResolverError, VideoListFilter,
+    VideoRecord, VideoSort, WatchHistoryEntry,
 };
 use crate::proxy::{handle_protocol_request, StreamProxyState, STREAM_SCHEME};
+use crate::resolver::url_utils::extract_first_url;
 use crate::resolver::LinkResolver;
 
 #[derive(Debug, Serialize)]
@@ -68,10 +69,37 @@ async fn resolve_and_persist(
     db: &Database,
     cache: &CacheManager,
 ) -> Result<ResolvedMedia, String> {
-    let mut resolved = resolver
-        .resolve_raw_input(raw_input)
-        .await
-        .map_err(|err| err.to_string())?;
+    let mut resolved = match resolver.resolve_raw_input(raw_input).await {
+        Ok(res) => res,
+        Err(err) => {
+            if let Some(url) = extract_first_url(raw_input) {
+                if let Ok(Some(existing)) = db.get_video_by_any_url(&url) {
+                    let local_ready = existing
+                        .local_video_path
+                        .as_deref()
+                        .map(Path::new)
+                        .is_some_and(|p| {
+                            std::fs::metadata(p)
+                                .map(|m| m.is_file() && m.len() > 0)
+                                .unwrap_or(false)
+                        });
+                    if local_ready
+                        || matches!(
+                            err,
+                            ResolverError::OfflineOrNetwork(_) | ResolverError::NetworkError(_)
+                        )
+                    {
+                        let _ = db.touch_video_accessed(&existing.id, Utc::now().timestamp());
+                        let mut media =
+                            video_record_to_resolved_media(existing, resolver.proxy(), None);
+                        media.already_in_library = true;
+                        return Ok(media);
+                    }
+                }
+            }
+            return Err(err.to_string());
+        }
+    };
 
     let local_thumb_path = if let Some(ref thumb_url) = resolved.thumbnail_url {
         match cache
@@ -92,8 +120,8 @@ async fn resolve_and_persist(
         None
     };
 
-    let saved = db
-        .upsert_resolved_video(&UpsertVideoInput {
+    let outcome = db
+        .upsert_resolved_video_with_status(&UpsertVideoInput {
             id: resolved.id.clone(),
             platform: resolved.platform,
             original_url: resolved.original_url.clone(),
@@ -110,7 +138,10 @@ async fn resolve_and_persist(
         })
         .map_err(|err| err.to_string())?;
 
-    Ok(merge_saved_record_into_resolved(&mut resolved, saved, resolver.proxy(), db))
+    let mut final_media =
+        merge_saved_record_into_resolved(&mut resolved, outcome.record, resolver.proxy(), db);
+    final_media.already_in_library = outcome.already_existed;
+    Ok(final_media)
 }
 
 async fn re_resolve_and_persist(
@@ -526,11 +557,10 @@ pub fn run() {
             setup_proxy.set_thumbs_dir(thumbs_dir.clone());
 
             let db_path = app_data_dir.join("hermit_eyes.db");
-            let db = Database::open(&db_path)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+            let db = Database::open(&db_path).map_err(|e| std::io::Error::other(e.to_string()))?;
             let fts5_ok = db
                 .verify_fts5_available()
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
             if !fts5_ok {
                 return Err(Box::new(std::io::Error::new(
                     std::io::ErrorKind::Unsupported,
@@ -539,7 +569,7 @@ pub fn run() {
             }
 
             let cache_manager = CacheManager::new(thumbs_dir, videos_dir, setup_proxy.clone())
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
 
             app.manage(db);
             app.manage(cache_manager);

@@ -91,7 +91,7 @@ END;
 CREATE TABLE IF NOT EXISTS collections (
     id TEXT PRIMARY KEY,
     name TEXT UNIQUE NOT NULL,
-    accent_color TEXT NOT NULL DEFAULT '#38BDF8',
+    accent_color TEXT NOT NULL DEFAULT '#2F91EB',
     icon TEXT,
     created_at INTEGER NOT NULL
 );

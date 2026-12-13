@@ -23,22 +23,26 @@ impl Platform {
         }
     }
 
-    pub fn from_str(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "tiktok" => Some(Platform::TikTok),
-            "instagram" => Some(Platform::Instagram),
-            "youtube_shorts" => Some(Platform::YouTubeShorts),
-            "facebook_reels" => Some(Platform::FacebookReels),
-            _ => None,
-        }
-    }
-
     pub fn display_name(self) -> &'static str {
         match self {
             Platform::TikTok => "TikTok",
             Platform::Instagram => "Instagram",
             Platform::YouTubeShorts => "YouTube Shorts",
             Platform::FacebookReels => "Facebook Reels",
+        }
+    }
+}
+
+impl std::str::FromStr for Platform {
+    type Err = ();
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "tiktok" => Ok(Platform::TikTok),
+            "instagram" => Ok(Platform::Instagram),
+            "youtube_shorts" => Ok(Platform::YouTubeShorts),
+            "facebook_reels" => Ok(Platform::FacebookReels),
+            _ => Err(()),
         }
     }
 }
@@ -84,6 +88,8 @@ pub struct ResolvedMedia {
     pub last_watched_at: Option<i64>,
     pub last_position_secs: f64,
     pub collection_ids: Vec<String>,
+    #[serde(default)]
+    pub already_in_library: bool,
     pub diagnostics: ResolveDiagnostics,
 }
 
@@ -232,6 +238,15 @@ pub enum ResolverError {
 
     #[error("Unsupported link host or platform: {0}")]
     UnsupportedPlatform(String),
+
+    #[error("Offline or unable to reach platform: {0}")]
+    OfflineOrNetwork(String),
+
+    #[error("This video appears private, removed, or unavailable: {0}")]
+    PrivateOrRemoved(String),
+
+    #[error("Platform rate-limited the request. Try again shortly: {0}")]
+    RateLimited(String),
 
     #[error("Network request failed: {0}")]
     NetworkError(String),

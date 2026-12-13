@@ -2,10 +2,10 @@
 
 @theme {
   --color-oled-canvas: #000000;
-  --color-surface-1: #0a0a0f;
-  --color-surface-2: #12121c;
+  --color-surface-1: #09090d;
+  --color-surface-2: #111118;
   --color-border-subtle: rgba(255, 255, 255, 0.08);
-  --color-neon-blue: #38bdf8;
+  --color-neon-blue: #2f91eb;
   --color-neon-violet: #a855f7;
   --color-neon-pink: #ec4899;
   --font-sans: "Inter", "Plus Jakarta Sans", "Segoe UI Variable", system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
@@ -48,7 +48,7 @@
   }
 
   *::-webkit-scrollbar-thumb:hover {
-    background: rgba(56, 189, 248, 0.4);
+    background: rgba(47, 145, 235, 0.45);
   }
 }
 
@@ -60,6 +60,11 @@
   padding-bottom: env(safe-area-inset-bottom, 0px);
 }
 
+.safe-px {
+  padding-left: env(safe-area-inset-left, 0px);
+  padding-right: env(safe-area-inset-right, 0px);
+}
+
 .hermit-range {
   -webkit-appearance: none;
   appearance: none;
@@ -67,7 +72,7 @@
 }
 
 .hermit-range::-webkit-slider-runnable-track {
-  height: 4px;
+  height: 3px;
   border-radius: 9999px;
   background: transparent;
 }
@@ -75,12 +80,12 @@
 .hermit-range::-webkit-slider-thumb {
   -webkit-appearance: none;
   appearance: none;
-  height: 14px;
-  width: 14px;
+  height: 13px;
+  width: 13px;
   border-radius: 9999px;
-  background: #38bdf8;
+  background: #2f91eb;
   border: 2px solid #ffffff;
-  box-shadow: 0 0 12px rgba(56, 189, 248, 0.85);
+  box-shadow: 0 0 10px rgba(47, 145, 235, 0.8);
   margin-top: -5px;
   transition: transform 0.12s ease;
 }
@@ -90,10 +95,10 @@
 }
 
 .hermit-range::-moz-range-thumb {
-  height: 14px;
-  width: 14px;
+  height: 13px;
+  width: 13px;
   border-radius: 9999px;
-  background: #38bdf8;
+  background: #2f91eb;
   border: 2px solid #ffffff;
-  box-shadow: 0 0 12px rgba(56, 189, 248, 0.85);
+  box-shadow: 0 0 10px rgba(47, 145, 235, 0.8);
 }

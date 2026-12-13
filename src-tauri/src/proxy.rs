@@ -219,11 +219,11 @@ pub fn resolve_local_range(
     file_size: u64,
     spec: Option<ByteRangeSpec>,
     max_chunk: u64,
-) -> Result<(StatusCode, u64, u64), ()> {
+) -> Option<(StatusCode, u64, u64)> {
     if file_size == 0 {
         return match spec {
-            None => Ok((StatusCode::OK, 0, 0)),
-            Some(_) => Err(()),
+            None => Some((StatusCode::OK, 0, 0)),
+            Some(_) => None,
         };
     }
 
@@ -231,19 +231,19 @@ pub fn resolve_local_range(
     match spec {
         None => {
             let (_, end) = compute_bounded_range(0, Some(last_byte), max_chunk.max(file_size));
-            Ok((StatusCode::OK, 0, end))
+            Some((StatusCode::OK, 0, end))
         }
         Some(ByteRangeSpec::FromTo { start, end }) => {
             if start >= file_size {
-                return Err(());
+                return None;
             }
             let (s, e) = compute_bounded_range(start, end, max_chunk);
-            Ok((StatusCode::PARTIAL_CONTENT, s, e.min(last_byte)))
+            Some((StatusCode::PARTIAL_CONTENT, s, e.min(last_byte)))
         }
         Some(ByteRangeSpec::Suffix { len }) => {
             let start = file_size.saturating_sub(len);
             let (s, e) = compute_bounded_range(start, Some(last_byte), max_chunk);
-            Ok((StatusCode::PARTIAL_CONTENT, s, e.min(last_byte)))
+            Some((StatusCode::PARTIAL_CONTENT, s, e.min(last_byte)))
         }
     }
 }
@@ -462,8 +462,8 @@ pub(crate) async fn serve_local_file(
 
         let (status, start, end) =
             match resolve_local_range(file_size, range_spec, MAX_OPEN_RANGE_CHUNK) {
-                Ok(v) => v,
-                Err(_) => {
+                Some(v) => v,
+                None => {
                     return with_cors_headers(
                         Response::builder().status(StatusCode::RANGE_NOT_SATISFIABLE),
                     )
@@ -742,7 +742,7 @@ mod tests {
     fn resolves_local_file_ranges_accurately() {
         assert_eq!(
             resolve_local_range(5000, Some(ByteRangeSpec::FromTo { start: 0, end: None }), 2048),
-            Ok((StatusCode::PARTIAL_CONTENT, 0, 2047))
+            Some((StatusCode::PARTIAL_CONTENT, 0, 2047))
         );
         assert_eq!(
             resolve_local_range(
@@ -753,11 +753,11 @@ mod tests {
                 }),
                 2048
             ),
-            Ok((StatusCode::PARTIAL_CONTENT, 4000, 4999))
+            Some((StatusCode::PARTIAL_CONTENT, 4000, 4999))
         );
         assert_eq!(
             resolve_local_range(5000, Some(ByteRangeSpec::Suffix { len: 500 }), 2048),
-            Ok((StatusCode::PARTIAL_CONTENT, 4500, 4999))
+            Some((StatusCode::PARTIAL_CONTENT, 4500, 4999))
         );
         assert_eq!(
             resolve_local_range(
@@ -768,7 +768,7 @@ mod tests {
                 }),
                 2048
             ),
-            Err(())
+            None
         );
     }
 

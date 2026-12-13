@@ -36,6 +36,73 @@ const DEFAULT_SETTINGS: AppSettings = {
   clipboard_auto_detect: true,
 };
 
+export type ResolveErrorCategory =
+  | "invalid"
+  | "offline"
+  | "private"
+  | "rate_limit"
+  | "generic";
+
+export interface ResolveErrorInfo {
+  message: string;
+  rawInput: string;
+  category: ResolveErrorCategory;
+}
+
+function classifyResolveError(err: unknown): {
+  category: ResolveErrorCategory;
+  message: string;
+} {
+  const raw = String(err).trim();
+  const lower = raw.toLowerCase();
+  if (
+    lower.includes("no valid http/https url") ||
+    lower.includes("unsupported link host")
+  ) {
+    return {
+      category: "invalid",
+      message:
+        "Unsupported or invalid video link. Copy a TikTok, Instagram, YouTube Shorts, or Facebook Reels URL.",
+    };
+  }
+  if (
+    lower.includes("offline or unable") ||
+    lower.includes("dns") ||
+    lower.includes("timed out") ||
+    lower.includes("connection") ||
+    (typeof navigator !== "undefined" && !navigator.onLine)
+  ) {
+    return {
+      category: "offline",
+      message:
+        "You appear to be offline or the platform could not be reached. Open Library to watch offline-saved videos.",
+    };
+  }
+  if (
+    lower.includes("private, removed") ||
+    lower.includes("deleted") ||
+    lower.includes("404") ||
+    lower.includes("410")
+  ) {
+    return {
+      category: "private",
+      message:
+        "This video appears private, removed, or unavailable without login.",
+    };
+  }
+  if (lower.includes("rate-limited") || lower.includes("429")) {
+    return {
+      category: "rate_limit",
+      message:
+        "The platform temporarily rate-limited this request. Wait a moment and try again.",
+    };
+  }
+  return {
+    category: "generic",
+    message: raw || "Could not load this video link.",
+  };
+}
+
 let sessionRequestCounter = 0;
 
 interface AppState {
@@ -45,6 +112,7 @@ interface AppState {
   quickAddOpen: boolean;
   collectionPickerVideoId: string | null;
   toasts: ToastMessage[];
+  lastResolveError: ResolveErrorInfo | null;
 
   videos: VideoRecord[];
   libraryLoading: boolean;
@@ -91,6 +159,7 @@ interface AppState {
 
   pushToast: (message: string, tone?: ToastTone) => void;
   dismissToast: (id: string) => void;
+  clearResolveError: () => void;
 
   bootstrap: () => Promise<void>;
   refreshLibrary: () => Promise<void>;
@@ -151,6 +220,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   quickAddOpen: false,
   collectionPickerVideoId: null,
   toasts: [],
+  lastResolveError: null,
 
   videos: [],
   libraryLoading: false,
@@ -210,6 +280,8 @@ export const useAppStore = create<AppState>((set, get) => ({
     set((state) => ({
       toasts: state.toasts.filter((t) => t.id !== id),
     })),
+
+  clearResolveError: () => set({ lastResolveError: null }),
 
   bootstrap: async () => {
     try {
@@ -310,11 +382,13 @@ export const useAppStore = create<AppState>((set, get) => ({
       return null;
     }
 
-    set({ resolvingUrl: true, quickAddOpen: false });
+    set({ resolvingUrl: true, lastResolveError: null });
     try {
       const media = await api.resolveAndSaveUrl(trimmed);
       set({
         resolvingUrl: false,
+        quickAddOpen: false,
+        lastResolveError: null,
         activeMedia: media,
         activeView: "feed",
         queueIds: [media.id],
@@ -329,15 +403,25 @@ export const useAppStore = create<AppState>((set, get) => ({
       ]);
 
       get().pushToast(
-        sourceLabel
+        media.already_in_library
+          ? `Already in library: opened "${media.title}"`
+          : sourceLabel
           ? `Loaded via ${sourceLabel}`
           : `Playing ${media.title}`,
-        "success"
+        media.already_in_library ? "info" : "success"
       );
       return media;
     } catch (err) {
-      set({ resolvingUrl: false });
-      get().pushToast(String(err), "error");
+      const classified = classifyResolveError(err);
+      set({
+        resolvingUrl: false,
+        lastResolveError: {
+          category: classified.category,
+          message: classified.message,
+          rawInput: trimmed,
+        },
+      });
+      get().pushToast(classified.message, "error");
       return null;
     }
   },

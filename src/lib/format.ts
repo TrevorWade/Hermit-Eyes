@@ -41,3 +41,35 @@ export function formatRelativeTime(unixSecs: number | null | undefined): string 
     day: "numeric",
   });
 }
+
+export function hasValidDuration(
+  seconds: number | null | undefined
+): seconds is number {
+  return (
+    typeof seconds === "number" &&
+    Number.isFinite(seconds) &&
+    seconds >= 1
+  );
+}
+
+export function formatDisplayTitle(
+  title: string,
+  authorHandle?: string | null
+): string {
+  const trimmedTitle = title.trim();
+  if (!trimmedTitle) return "Untitled Video";
+
+  const cleanHandle = authorHandle?.trim().replace(/^@+/, "");
+  if (!cleanHandle) return trimmedTitle;
+
+  if (
+    trimmedTitle.length > cleanHandle.length &&
+    trimmedTitle.toLowerCase().startsWith(cleanHandle.toLowerCase())
+  ) {
+    const rest = trimmedTitle.slice(cleanHandle.length);
+    if (rest && !/^[\s:|/-]/.test(rest)) {
+      return `${trimmedTitle.slice(0, cleanHandle.length)}: ${rest}`;
+    }
+  }
+  return trimmedTitle;
+}

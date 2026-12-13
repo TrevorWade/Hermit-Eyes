@@ -1,17 +1,20 @@
-import { FormEvent, useEffect, useRef, useState } from "react";
-import { ClipboardPaste, Link2, Loader2, Play, X } from "lucide-react";
+import { type FormEvent, useEffect, useRef, useState } from "react";
+import { AlertCircle, ClipboardPaste, Link2, Loader2, Play, X } from "lucide-react";
 import {
   extractSupportedVideoUrl,
+  parseIncomingLink,
   readClipboardTextSafe,
 } from "../../lib/intake";
 import { useAppStore } from "../../stores/useAppStore";
-import { PLATFORM_BADGE_CLASSES, PLATFORM_LABELS } from "../../types/media";
+import { ActionButton, PlatformTag } from "../ui/primitives";
 
 export function QuickAddModal() {
   const open = useAppStore((s) => s.quickAddOpen);
   const setOpen = useAppStore((s) => s.setQuickAddOpen);
   const resolveAndPlay = useAppStore((s) => s.resolveAndPlay);
   const resolvingUrl = useAppStore((s) => s.resolvingUrl);
+  const lastResolveError = useAppStore((s) => s.lastResolveError);
+  const clearResolveError = useAppStore((s) => s.clearResolveError);
   const pushToast = useAppStore((s) => s.pushToast);
 
   const [value, setValue] = useState("");
@@ -19,15 +22,29 @@ export function QuickAddModal() {
 
   useEffect(() => {
     if (!open) return;
+
     const timer = window.setTimeout(() => {
       inputRef.current?.focus();
     }, 50);
-    return () => window.clearTimeout(timer);
-  }, [open]);
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        clearResolveError();
+        setOpen(false);
+      }
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [open, setOpen, clearResolveError]);
 
   if (!open) return null;
 
   const detected = extractSupportedVideoUrl(value);
+  const parsedUrl = detected ? null : parseIncomingLink(value);
 
   const handlePaste = async () => {
     try {
@@ -51,103 +68,139 @@ export function QuickAddModal() {
     }
   };
 
+  const closeModal = () => {
+    clearResolveError();
+    setOpen(false);
+  };
+
   return (
     <div
-      className="fixed inset-0 z-50 flex items-end justify-center bg-black/80 backdrop-blur-sm md:items-center md:p-4"
-      onClick={() => setOpen(false)}
+      className="fixed inset-0 z-50 flex items-end justify-center bg-black/80 backdrop-blur-sm md:items-start md:px-4 md:pt-[15vh]"
+      onClick={closeModal}
     >
       <div
-        className="safe-pb w-full max-w-lg rounded-t-3xl border border-white/15 bg-surface-1 p-5 shadow-[0_0_60px_rgba(56,189,248,0.22)] md:rounded-3xl"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="quick-add-title"
+        className="safe-pb w-full max-w-lg rounded-t-2xl border-x border-t border-white/[0.1] bg-surface-1 md:rounded-2xl md:border"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="mb-4 flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2.5">
-            <img
-              src="/hermit-eyes-icon.png"
-              alt="Hermit Eyes"
-              className="h-8 w-8 rounded-xl border border-neon-blue/35 bg-black object-contain"
-            />
-            <div>
-              <h2 className="text-sm font-semibold text-white">
-                Quick-Add Video Link
-              </h2>
-              <p className="text-xs text-slate-400">
-                TikTok, Instagram Reels, YouTube Shorts, or Facebook Reels
-              </p>
-            </div>
+        <div className="flex items-center justify-between border-b border-white/[0.08] px-4 py-3">
+          <div className="flex items-center gap-2">
+            <Link2 className="h-3.5 w-3.5 text-neon-blue" />
+            <h2
+              id="quick-add-title"
+              className="text-xs font-semibold text-white"
+            >
+              Quick Add Link
+            </h2>
           </div>
-          <button
-            type="button"
-            onClick={() => setOpen(false)}
-            aria-label="Close Quick-Add"
-            className="rounded-xl border border-white/[0.08] bg-surface-2 p-2 text-slate-400 transition hover:text-white"
-          >
-            <X className="h-4 w-4" />
-          </button>
+
+          <div className="flex items-center gap-2">
+            <kbd className="hidden rounded border border-white/[0.08] bg-black px-1.5 py-0.5 font-mono text-[10px] text-slate-500 md:inline-block">
+              ESC
+            </kbd>
+            <button
+              type="button"
+              onClick={closeModal}
+              aria-label="Close Quick-Add"
+              className="rounded-lg p-1 text-slate-400 transition hover:bg-white/[0.06] hover:text-white"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
         </div>
 
-        <form onSubmit={handleSubmit} className="space-y-3">
-          <div className="relative flex items-center">
-            <Link2 className="pointer-events-none absolute left-3.5 h-4 w-4 text-slate-500" />
+        <form onSubmit={handleSubmit} className="space-y-3 p-4 pb-5 md:p-5">
+          <div className="flex items-center gap-2 rounded-xl border border-white/[0.1] bg-black p-1.5 pl-3 transition focus-within:border-neon-blue/60">
             <input
               ref={inputRef}
               type="text"
               value={value}
-              onChange={(e) => setValue(e.target.value)}
-              placeholder="Paste URL or full share sheet message..."
-              className="w-full rounded-xl border border-white/15 bg-black py-3 pl-10 pr-20 text-sm text-white placeholder-slate-500 outline-none focus:border-neon-blue/70 focus:shadow-[0_0_0_2px_rgba(56,189,248,0.18)]"
+              onChange={(e) => {
+                setValue(e.target.value);
+                if (lastResolveError) clearResolveError();
+              }}
+              placeholder="Paste video URL or share text..."
+              aria-label="Video link or share text"
+              className="min-w-0 flex-1 bg-transparent py-1.5 text-sm text-white placeholder-slate-500 outline-none"
             />
-            <button
+            {value.length > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  setValue("");
+                  inputRef.current?.focus();
+                }}
+                aria-label="Clear link input"
+                className="shrink-0 rounded-lg p-1.5 text-slate-500 transition hover:text-slate-200"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            )}
+            <ActionButton
               type="button"
+              variant="secondary"
+              size="sm"
               onClick={() => void handlePaste()}
-              className="absolute right-2 inline-flex items-center gap-1 rounded-lg border border-white/[0.08] bg-surface-2 px-2.5 py-1.5 text-[11px] font-medium text-slate-200 hover:border-neon-blue/40 hover:text-white"
+              className="shrink-0"
             >
-              <ClipboardPaste className="h-3 w-3 text-neon-blue" />
-              Paste
-            </button>
+              <ClipboardPaste className="h-3.5 w-3.5 text-neon-blue" />
+              <span>Paste</span>
+            </ActionButton>
           </div>
 
-          <div className="flex min-h-[28px] items-center justify-between gap-2 text-xs">
+          <div className="flex min-h-[34px] items-center rounded-xl border border-white/[0.06] bg-black/50 px-3 py-1.5">
             {detected ? (
               <div className="flex min-w-0 items-center gap-2">
-                <span
-                  className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
-                    PLATFORM_BADGE_CLASSES[detected.platform]
-                  }`}
-                >
-                  {PLATFORM_LABELS[detected.platform]}
-                </span>
+                <PlatformTag platform={detected.platform} className="shrink-0" />
                 <span className="truncate font-mono text-[11px] text-slate-400">
                   {detected.url}
                 </span>
               </div>
+            ) : parsedUrl ? (
+              <div className="flex min-w-0 items-center gap-2 text-[11px]">
+                <span className="shrink-0 text-slate-400">
+                  Unsupported host
+                </span>
+                <span className="truncate font-mono text-slate-500">
+                  {parsedUrl}
+                </span>
+              </div>
             ) : (
               <span className="text-[11px] text-slate-500">
-                Supports short links including tiktok.com/t/, fb.watch, and youtu.be
+                TikTok, Instagram, YouTube Shorts, Facebook Reels
               </span>
             )}
           </div>
 
-          <div className="flex justify-end gap-2 pt-1">
-            <button
+          {lastResolveError && (
+            <div className="flex items-start gap-2 rounded-xl border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
+              <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-300" />
+              <span className="leading-relaxed">{lastResolveError.message}</span>
+            </div>
+          )}
+
+          <div className="flex items-center justify-end gap-2 pt-1">
+            <ActionButton
               type="button"
-              onClick={() => setOpen(false)}
-              className="rounded-xl border border-white/[0.08] bg-surface-2 px-4 py-2 text-xs font-medium text-slate-300 hover:text-white"
+              variant="ghost"
+              onClick={closeModal}
             >
               Cancel
-            </button>
-            <button
+            </ActionButton>
+            <ActionButton
               type="submit"
+              variant="primary"
               disabled={resolvingUrl || !value.trim()}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-neon-blue via-neon-violet to-neon-pink px-5 py-2 text-xs font-semibold text-white shadow-[0_0_24px_rgba(56,189,248,0.3)] transition hover:brightness-110 disabled:opacity-50"
             >
               {resolvingUrl ? (
-                <Loader2 className="h-4 w-4 animate-spin" />
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
               ) : (
-                <Play className="h-4 w-4 fill-current" />
+                <Play className="h-3.5 w-3.5 fill-current" />
               )}
-              Resolve & Play
-            </button>
+              <span>Resolve &amp; Play</span>
+            </ActionButton>
           </div>
         </form>
       </div>

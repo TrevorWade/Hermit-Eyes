@@ -40,6 +40,7 @@ export interface ResolvedMedia {
   last_watched_at: number | null;
   last_position_secs: number;
   collection_ids: string[];
+  already_in_library?: boolean;
   diagnostics: ResolveDiagnostics;
 }
 

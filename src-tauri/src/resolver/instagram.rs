@@ -318,14 +318,43 @@ pub(crate) fn parse_instagram_embed_html(html: &str) -> InstagramParsed {
     if out.title.is_none() {
         if let Ok(sel) = Selector::parse(".Caption") {
             if let Some(el) = doc.select(&sel).next() {
-                let text = el
+                let caption_username = Selector::parse(".CaptionUsername")
+                    .ok()
+                    .and_then(|u_sel| el.select(&u_sel).next())
+                    .map(|u| {
+                        u.text()
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                            .split_whitespace()
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    })
+                    .filter(|s| !s.is_empty());
+
+                let raw_joined = el
                     .text()
-                    .collect::<String>()
+                    .collect::<Vec<_>>()
+                    .join(" ")
                     .split_whitespace()
                     .collect::<Vec<_>>()
                     .join(" ");
-                if !text.is_empty() {
-                    out.title = Some(text);
+
+                let clean_title = if let Some(ref uname) = caption_username {
+                    let trimmed = raw_joined
+                        .strip_prefix(uname.as_str())
+                        .map(str::trim)
+                        .unwrap_or(raw_joined.as_str());
+                    if trimmed.is_empty() {
+                        uname.clone()
+                    } else {
+                        format!("{uname}: {trimmed}")
+                    }
+                } else {
+                    raw_joined
+                };
+
+                if !clean_title.is_empty() {
+                    out.title = Some(clean_title);
                 }
             }
         }
@@ -560,6 +589,23 @@ mod tests {
         assert_eq!(
             parsed.video_url.as_deref(),
             Some("https://scontent.cdninstagram.com/v/sjs.mp4?oe=aaa&oh=bbb")
+        );
+    }
+
+    #[test]
+    fn separates_instagram_caption_username_from_body() {
+        let html = r#"
+        <html><body>
+          <div class="Caption">
+            <a class="CaptionUsername">forwardtilt</a>
+            No reaction on this clip
+          </div>
+        </body></html>
+        "#;
+        let parsed = parse_instagram_embed_html(html);
+        assert_eq!(
+            parsed.title.as_deref(),
+            Some("forwardtilt: No reaction on this clip")
         );
     }
 }

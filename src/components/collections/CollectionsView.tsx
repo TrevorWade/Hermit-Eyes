@@ -1,4 +1,4 @@
-import { FormEvent, useState } from "react";
+import { type FormEvent, useState } from "react";
 import {
   Check,
   Edit3,
@@ -12,9 +12,14 @@ import {
 import { api } from "../../lib/api";
 import { formatRelativeTime } from "../../lib/format";
 import { useAppStore } from "../../stores/useAppStore";
+import {
+  ActionButton,
+  ConfirmActionButton,
+  EmptyState,
+} from "../ui/primitives";
 
 const ACCENT_SWATCHES = [
-  "#38BDF8",
+  "#2F91EB",
   "#A855F7",
   "#EC4899",
   "#10B981",
@@ -35,19 +40,46 @@ export function CollectionsView() {
 
   const [name, setName] = useState("");
   const [accentColor, setAccentColor] = useState(ACCENT_SWATCHES[0]);
+  const [creating, setCreating] = useState(false);
+
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editingName, setEditingName] = useState("");
   const [editingColor, setEditingColor] = useState(ACCENT_SWATCHES[0]);
-  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [savingEdit, setSavingEdit] = useState(false);
+  const [loadingFeedId, setLoadingFeedId] = useState<string | null>(null);
 
   const handleCreate = async (e: FormEvent) => {
     e.preventDefault();
-    if (!name.trim()) return;
-    await createCollection(name.trim(), accentColor);
-    setName("");
+    const trimmed = name.trim();
+    if (!trimmed || creating) return;
+    setCreating(true);
+    try {
+      await createCollection(trimmed, accentColor);
+      setName("");
+    } finally {
+      setCreating(false);
+    }
   };
 
-  const handlePlayCollection = async (collectionId: string, collectionName: string) => {
+  const handleSaveRename = async (e: FormEvent, collectionId: string) => {
+    e.preventDefault();
+    const trimmed = editingName.trim();
+    if (!trimmed || savingEdit) return;
+    setSavingEdit(true);
+    try {
+      await renameCollection(collectionId, trimmed, editingColor);
+      setEditingId(null);
+    } finally {
+      setSavingEdit(false);
+    }
+  };
+
+  const handlePlayCollection = async (
+    collectionId: string,
+    collectionName: string
+  ) => {
+    if (loadingFeedId) return;
+    setLoadingFeedId(collectionId);
     try {
       const items = await api.listVideos(
         { collection_id: collectionId },
@@ -66,6 +98,8 @@ export function CollectionsView() {
       );
     } catch (err) {
       pushToast(`Failed to start collection feed: ${String(err)}`, "error");
+    } finally {
+      setLoadingFeedId(null);
     }
   };
 
@@ -76,212 +110,214 @@ export function CollectionsView() {
   };
 
   return (
-    <div className="mx-auto w-full max-w-6xl min-w-0 space-y-5 p-4 pb-24 md:p-6">
+    <div className="mx-auto w-full max-w-6xl min-w-0 space-y-4 p-4 pb-24 md:p-6 md:pb-8">
+      {/* Compact Header Row */}
       <div className="flex items-center gap-2.5">
-        <FolderHeart className="h-5 w-5 text-neon-violet" />
-        <div>
-          <h1 className="text-lg font-semibold tracking-tight text-white">
-            Collections
-          </h1>
-          <p className="text-xs text-slate-400">
-            Organize clips into color-coded folders and play any folder as a vertical feed.
-          </p>
-        </div>
+        <h1 className="text-base font-semibold tracking-tight text-white sm:text-lg">
+          Collections
+        </h1>
+        <span className="rounded-md border border-white/[0.08] bg-surface-1 px-2 py-0.5 font-mono text-[11px] tabular-nums text-slate-400">
+          {collections.length}
+        </span>
       </div>
 
-      {/* Create Form */}
+      {/* Inline Create Bar */}
       <form
         onSubmit={handleCreate}
-        className="flex flex-col gap-3 rounded-2xl border border-white/[0.08] bg-surface-1 p-4 sm:flex-row sm:items-center"
+        className="flex flex-col gap-2.5 rounded-2xl border border-white/[0.08] bg-surface-1 p-2.5 sm:flex-row sm:items-center"
       >
         <input
           type="text"
           value={name}
           onChange={(e) => setName(e.target.value)}
-          placeholder="New collection name (e.g. Editing Inspo, Recipes, Workouts)..."
-          className="min-w-0 flex-1 rounded-xl border border-white/[0.08] bg-black px-3.5 py-2.5 text-xs text-white placeholder-slate-500 outline-none focus:border-neon-violet/60"
+          placeholder="New collection name..."
+          aria-label="New collection name"
+          className="h-9 min-w-0 flex-1 rounded-xl border border-white/[0.08] bg-black px-3 text-xs text-white placeholder-slate-500 outline-none transition-colors focus:border-neon-blue/60"
         />
 
-        <div className="flex items-center gap-1.5">
-          {ACCENT_SWATCHES.map((swatch) => (
-            <button
-              key={swatch}
-              type="button"
-              onClick={() => setAccentColor(swatch)}
-              aria-label={`Select accent color ${swatch}`}
-              className={`h-6 w-6 rounded-full border-2 transition ${
-                accentColor === swatch
-                  ? "scale-110 border-white"
-                  : "border-transparent opacity-75 hover:opacity-100"
-              }`}
-              style={{ backgroundColor: swatch }}
-            />
-          ))}
-        </div>
+        <div className="flex items-center justify-between gap-3 sm:justify-end">
+          <div
+            className="flex items-center gap-1.5 px-1"
+            role="radiogroup"
+            aria-label="Collection color"
+          >
+            {ACCENT_SWATCHES.map((swatch) => {
+              const selected = accentColor === swatch;
+              return (
+                <button
+                  key={swatch}
+                  type="button"
+                  role="radio"
+                  aria-checked={selected}
+                  aria-label={`Select accent color ${swatch}`}
+                  onClick={() => setAccentColor(swatch)}
+                  className={`h-4 w-4 rounded-full transition-transform ${
+                    selected
+                      ? "scale-110 ring-2 ring-white ring-offset-2 ring-offset-surface-1"
+                      : "opacity-65 hover:opacity-100"
+                  }`}
+                  style={{ backgroundColor: swatch }}
+                />
+              );
+            })}
+          </div>
 
-        <button
-          type="submit"
-          disabled={!name.trim()}
-          className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-gradient-to-r from-neon-violet to-neon-pink px-4 py-2.5 text-xs font-semibold text-white transition hover:brightness-110 disabled:opacity-45"
-        >
-          <FolderPlus className="h-4 w-4" />
-          Create Collection
-        </button>
+          <ActionButton
+            type="submit"
+            variant="primary"
+            size="sm"
+            disabled={!name.trim() || creating}
+          >
+            <FolderPlus className="h-3.5 w-3.5" />
+            <span>Create</span>
+          </ActionButton>
+        </div>
       </form>
 
-      {/* Grid */}
+      {/* Collection Grid or Empty State */}
       {collections.length === 0 ? (
-        <div className="rounded-3xl border border-white/[0.08] bg-surface-1 px-6 py-14 text-center">
-          <p className="text-sm font-medium text-white">No collections created yet</p>
-          <p className="mt-1 text-xs text-slate-400">
-            Create a folder above or use the Collections button on any video card.
-          </p>
-        </div>
+        <EmptyState
+          icon={<FolderHeart className="h-6 w-6 text-slate-500" />}
+          title="No collections yet"
+          description="Create a collection above or tag clips from the library."
+        />
       ) : (
-        <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-3">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
           {collections.map((col) => {
             const isEditing = editingId === col.id;
             return (
               <div
                 key={col.id}
-                className="flex min-w-0 flex-col justify-between gap-4 overflow-hidden rounded-2xl border border-white/[0.08] bg-surface-1 p-4"
+                className="flex min-w-0 flex-col justify-between gap-3.5 rounded-2xl border border-white/[0.08] bg-surface-1 p-4 transition-colors hover:border-white/[0.14]"
               >
-                <div className="space-y-2">
-                  <div className="flex items-start justify-between gap-2">
-                    {isEditing ? (
-                      <div className="flex min-w-0 flex-1 flex-col gap-2">
+                <div className="space-y-2.5">
+                  {isEditing ? (
+                    <form
+                      onSubmit={(e) => void handleSaveRename(e, col.id)}
+                      className="space-y-2"
+                    >
+                      <div className="flex items-center gap-1.5">
                         <input
                           type="text"
+                          autoFocus
                           value={editingName}
                           onChange={(e) => setEditingName(e.target.value)}
-                          className="w-full rounded-lg border border-neon-violet/50 bg-black px-2.5 py-1.5 text-xs text-white outline-none"
+                          onKeyDown={(e) => {
+                            if (e.key === "Escape") {
+                              setEditingId(null);
+                            }
+                          }}
+                          aria-label="Rename collection"
+                          className="h-8 min-w-0 flex-1 rounded-lg border border-neon-blue/50 bg-black px-2.5 text-xs text-white outline-none"
                         />
-                        <div className="flex items-center gap-1.5">
-                          {ACCENT_SWATCHES.map((swatch) => (
+                        <button
+                          type="submit"
+                          disabled={!editingName.trim() || savingEdit}
+                          title="Save"
+                          aria-label="Save collection name"
+                          className="rounded-lg border border-emerald-500/45 bg-emerald-500/15 p-1.5 text-emerald-200 transition hover:bg-emerald-500/25 disabled:opacity-40"
+                        >
+                          <Check className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setEditingId(null)}
+                          title="Cancel"
+                          aria-label="Cancel rename"
+                          className="rounded-lg border border-white/[0.08] bg-surface-2 p-1.5 text-slate-400 transition hover:text-white"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+
+                      <div className="flex items-center gap-1.5">
+                        {ACCENT_SWATCHES.map((swatch) => {
+                          const selected = editingColor === swatch;
+                          return (
                             <button
                               key={swatch}
                               type="button"
+                              aria-label={`Select color ${swatch}`}
                               onClick={() => setEditingColor(swatch)}
-                              className={`h-5 w-5 rounded-full border-2 ${
-                                editingColor === swatch
-                                  ? "border-white"
-                                  : "border-transparent opacity-70"
+                              className={`h-4 w-4 rounded-full transition-transform ${
+                                selected
+                                  ? "scale-110 ring-2 ring-white ring-offset-2 ring-offset-surface-1"
+                                  : "opacity-65 hover:opacity-100"
                               }`}
                               style={{ backgroundColor: swatch }}
                             />
-                          ))}
-                        </div>
+                          );
+                        })}
                       </div>
-                    ) : (
-                      <div className="flex min-w-0 items-center gap-2.5">
+                    </form>
+                  ) : (
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="flex min-w-0 items-center gap-2.5 pt-0.5">
                         <span
-                          className="h-3.5 w-3.5 shrink-0 rounded-full"
-                          style={{
-                            backgroundColor: col.accent_color,
-                            boxShadow: `0 0 12px ${col.accent_color}`,
-                          }}
+                          className="h-2.5 w-2.5 shrink-0 rounded-full"
+                          style={{ backgroundColor: col.accent_color }}
                         />
                         <h2 className="truncate text-sm font-semibold text-white">
                           {col.name}
                         </h2>
                       </div>
-                    )}
 
-                    <div className="flex shrink-0 items-center gap-1">
-                      {isEditing ? (
-                        <>
-                          <button
-                            type="button"
-                            onClick={async () => {
-                              if (!editingName.trim()) return;
-                              await renameCollection(
-                                col.id,
-                                editingName.trim(),
-                                editingColor
-                              );
-                              setEditingId(null);
-                            }}
-                            className="rounded-lg border border-emerald-500/45 bg-emerald-500/15 p-1.5 text-emerald-200"
-                          >
-                            <Check className="h-3.5 w-3.5" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setEditingId(null)}
-                            className="rounded-lg border border-white/10 bg-surface-2 p-1.5 text-slate-400"
-                          >
-                            <X className="h-3.5 w-3.5" />
-                          </button>
-                        </>
-                      ) : (
-                        <>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setEditingId(col.id);
-                              setEditingName(col.name);
-                              setEditingColor(col.accent_color);
-                            }}
-                            title="Rename collection"
-                            className="rounded-lg border border-white/[0.08] bg-surface-2 p-1.5 text-slate-400 hover:text-white"
-                          >
-                            <Edit3 className="h-3.5 w-3.5" />
-                          </button>
-                          {confirmDeleteId === col.id ? (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setConfirmDeleteId(null);
-                                void deleteCollection(col.id);
-                              }}
-                              onMouseLeave={() => setConfirmDeleteId(null)}
-                              className="rounded-lg border border-rose-500/50 bg-rose-500/20 px-2 py-1 text-[10px] font-semibold text-rose-200"
-                            >
-                              Delete?
-                            </button>
-                          ) : (
-                            <button
-                              type="button"
-                              onClick={() => setConfirmDeleteId(col.id)}
-                              title="Delete collection"
-                              className="rounded-lg border border-white/[0.08] bg-surface-2 p-1.5 text-slate-400 hover:border-rose-500/40 hover:text-rose-300"
-                            >
-                              <Trash2 className="h-3.5 w-3.5" />
-                            </button>
-                          )}
-                        </>
-                      )}
+                      <div className="flex shrink-0 items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingId(col.id);
+                            setEditingName(col.name);
+                            setEditingColor(col.accent_color);
+                          }}
+                          title="Rename collection"
+                          aria-label={`Rename ${col.name}`}
+                          className="rounded-lg border border-white/[0.08] bg-surface-2 p-1.5 text-slate-400 transition hover:border-white/20 hover:text-white"
+                        >
+                          <Edit3 className="h-3.5 w-3.5" />
+                        </button>
+
+                        <ConfirmActionButton
+                          compact
+                          label={`Delete ${col.name}`}
+                          confirmLabel="Delete?"
+                          icon={<Trash2 className="h-3.5 w-3.5" />}
+                          onConfirm={() => deleteCollection(col.id)}
+                        />
+                      </div>
                     </div>
-                  </div>
+                  )}
 
-                  <div className="flex items-center justify-between text-xs text-slate-400">
+                  <div className="flex items-center justify-between text-xs">
                     <span className="font-mono tabular-nums text-slate-300">
-                      {col.video_count} {col.video_count === 1 ? "video" : "videos"}
+                      {col.video_count}{" "}
+                      {col.video_count === 1 ? "video" : "videos"}
                     </span>
-                    <span className="text-[11px] text-slate-500">
-                      Created {formatRelativeTime(col.created_at)}
+                    <span className="text-[11px] tabular-nums text-slate-500">
+                      {formatRelativeTime(col.created_at)}
                     </span>
                   </div>
                 </div>
 
                 <div className="flex items-center gap-2 border-t border-white/[0.06] pt-3">
-                  <button
-                    type="button"
+                  <ActionButton
+                    variant="primary"
+                    size="sm"
+                    disabled={col.video_count === 0 || loadingFeedId === col.id}
                     onClick={() => void handlePlayCollection(col.id, col.name)}
-                    disabled={col.video_count === 0}
-                    className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-gradient-to-r from-neon-blue to-neon-violet px-3 py-2 text-xs font-semibold text-white disabled:opacity-35"
+                    className="flex-1"
                   >
                     <Play className="h-3.5 w-3.5 fill-current" />
-                    Play Feed
-                  </button>
-                  <button
-                    type="button"
+                    <span>Play Feed</span>
+                  </ActionButton>
+                  <ActionButton
+                    variant="secondary"
+                    size="sm"
                     onClick={() => void handleFilterLibrary(col.id)}
-                    className="inline-flex items-center gap-1.5 rounded-xl border border-white/[0.08] bg-surface-2 px-3 py-2 text-xs text-slate-200 hover:border-neon-blue/40"
                   >
-                    <Library className="h-3.5 w-3.5 text-neon-blue" />
-                    Browse
-                  </button>
+                    <Library className="h-3.5 w-3.5 text-slate-300" />
+                    <span>Browse</span>
+                  </ActionButton>
                 </div>
               </div>
             );

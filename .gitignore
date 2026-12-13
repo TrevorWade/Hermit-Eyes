@@ -3,6 +3,9 @@ dist
 dist-ssr
 *.local
 
+.cargo/config.toml
+referenceiconimage.jpg
+
 src-tauri/target
 src-tauri/gen/android/.gradle
 src-tauri/gen/android/app/build

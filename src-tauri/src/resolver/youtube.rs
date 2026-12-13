@@ -8,7 +8,8 @@ use url::Url;
 
 use crate::models::{Platform, ResolveDiagnostics, ResolverError};
 use crate::resolver::url_utils::{
-    default_browser_headers, encode_url_component, follow_redirects_with_body, DESKTOP_CHROME_UA,
+    classify_reqwest_error, default_browser_headers, encode_url_component,
+    follow_redirects_with_body, DESKTOP_CHROME_UA,
 };
 use crate::resolver::{ExtractedStream, ExtractedVideo, PlatformExtractor, ResolveContext};
 
@@ -286,13 +287,13 @@ async fn fetch_innertube_player(
         .json(&payload)
         .send()
         .await
-        .map_err(|e| ResolverError::NetworkError(e.to_string()))?;
+        .map_err(|e| classify_reqwest_error("YouTube player request failed", &e))?;
 
     let status = resp.status().as_u16();
     let body = resp
         .text()
         .await
-        .map_err(|e| ResolverError::NetworkError(e.to_string()))?;
+        .map_err(|e| classify_reqwest_error("reading YouTube player response failed", &e))?;
 
     Ok((status, body))
 }
@@ -335,10 +336,8 @@ pub fn extract_youtube_video_id(url: &Url) -> Option<(String, bool)> {
                     return Some((segments[1].to_string(), true));
                 }
             }
-            "embed" | "live" | "v" => {
-                if valid_id.is_match(segments[1]) {
-                    return Some((segments[1].to_string(), false));
-                }
+            "embed" | "live" | "v" if valid_id.is_match(segments[1]) => {
+                return Some((segments[1].to_string(), false));
             }
             _ => {}
         }

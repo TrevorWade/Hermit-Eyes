@@ -710,6 +710,7 @@ pub fn video_record_to_resolved_media(
         last_watched_at: record.last_watched_at,
         last_position_secs: record.last_position_secs,
         collection_ids: record.collection_ids,
+        already_in_library: false,
         diagnostics: diag,
     }
 }

@@ -1,17 +1,18 @@
 import { useCallback, useEffect, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { Bell, X } from "lucide-react";
+import { Bell, WifiOff, X } from "lucide-react";
 import { CollectionsView } from "./components/collections/CollectionsView";
 import { CollectionPickerModal } from "./components/common/CollectionPickerModal";
 import { ToastHost } from "./components/common/ToastHost";
 import { HistoryView } from "./components/history/HistoryView";
+import { AppBannerHeader } from "./components/layout/AppBannerHeader";
 import { DesktopSidebar } from "./components/layout/DesktopSidebar";
 import { MobileBottomNav } from "./components/layout/MobileBottomNav";
-import { TopHeader } from "./components/layout/TopHeader";
 import { LibraryView } from "./components/library/LibraryView";
 import { VerticalFeedPlayer } from "./components/player/VerticalFeedPlayer";
 import { QuickAddModal } from "./components/quickadd/QuickAddModal";
 import { SettingsView } from "./components/settings/SettingsView";
+import { PlatformTag } from "./components/ui/primitives";
 import {
   extractSupportedVideoUrl,
   readClipboardTextSafe,
@@ -20,12 +21,7 @@ import {
   type IntakeSource,
 } from "./lib/intake";
 import { useAppStore } from "./stores/useAppStore";
-import {
-  PLATFORM_BADGE_CLASSES,
-  PLATFORM_LABELS,
-  type CacheProgressEvent,
-  type Platform,
-} from "./types/media";
+import type { CacheProgressEvent, Platform } from "./types/media";
 
 const SOURCE_LABELS: Record<IntakeSource, string> = {
   android_share_cold: "Android Share",
@@ -38,15 +34,31 @@ const SOURCE_LABELS: Record<IntakeSource, string> = {
 
 function App() {
   const activeView = useAppStore((s) => s.activeView);
+  const setActiveView = useAppStore((s) => s.setActiveView);
   const health = useAppStore((s) => s.health);
   const settings = useAppStore((s) => s.settings);
   const activeMedia = useAppStore((s) => s.activeMedia);
+  const setActiveMedia = useAppStore((s) => s.setActiveMedia);
+  const quickAddOpen = useAppStore((s) => s.quickAddOpen);
   const setQuickAddOpen = useAppStore((s) => s.setQuickAddOpen);
+  const collectionPickerVideoId = useAppStore(
+    (s) => s.collectionPickerVideoId
+  );
+  const setCollectionPickerVideoId = useAppStore(
+    (s) => s.setCollectionPickerVideoId
+  );
+  const setOfflineOnly = useAppStore((s) => s.setOfflineOnly);
+  const refreshLibrary = useAppStore((s) => s.refreshLibrary);
   const bootstrap = useAppStore((s) => s.bootstrap);
   const resolveAndPlay = useAppStore((s) => s.resolveAndPlay);
   const handleCacheProgressEvent = useAppStore(
     (s) => s.handleCacheProgressEvent
   );
+
+  const [isOnline, setIsOnline] = useState(
+    typeof navigator !== "undefined" ? navigator.onLine : true
+  );
+  const [offlineBannerDismissed, setOfflineBannerDismissed] = useState(false);
 
   const [clipboardOffer, setClipboardOffer] = useState<{
     url: string;
@@ -59,6 +71,57 @@ function App() {
   useEffect(() => {
     void bootstrap();
   }, [bootstrap]);
+
+  useEffect(() => {
+    const handleOnline = () => {
+      setIsOnline(true);
+      setOfflineBannerDismissed(false);
+    };
+    const handleOffline = () => {
+      setIsOnline(false);
+      setOfflineBannerDismissed(false);
+    };
+    window.addEventListener("online", handleOnline);
+    window.addEventListener("offline", handleOffline);
+    return () => {
+      window.removeEventListener("online", handleOnline);
+      window.removeEventListener("offline", handleOffline);
+    };
+  }, []);
+
+  useEffect(() => {
+    window.__hermitHandleBack = () => {
+      if (quickAddOpen) {
+        setQuickAddOpen(false);
+        return true;
+      }
+      if (collectionPickerVideoId) {
+        setCollectionPickerVideoId(null);
+        return true;
+      }
+      if (activeView === "feed" && activeMedia) {
+        setActiveMedia(null);
+        return true;
+      }
+      if (activeView !== "feed") {
+        setActiveView("feed");
+        return true;
+      }
+      return false;
+    };
+    return () => {
+      delete window.__hermitHandleBack;
+    };
+  }, [
+    quickAddOpen,
+    collectionPickerVideoId,
+    activeView,
+    activeMedia,
+    setQuickAddOpen,
+    setCollectionPickerVideoId,
+    setActiveMedia,
+    setActiveView,
+  ]);
 
   useEffect(() => {
     let active = true;
@@ -149,19 +212,45 @@ function App() {
       <DesktopSidebar />
 
       <div className="flex min-h-screen min-w-0 flex-1 flex-col bg-black">
-        <TopHeader />
+        <AppBannerHeader />
+
+        {!isOnline && !offlineBannerDismissed && (
+          <div className="mx-4 mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3.5 py-2 text-xs text-amber-100">
+            <div className="flex min-w-0 items-center gap-2">
+              <WifiOff className="h-3.5 w-3.5 shrink-0 text-amber-300" />
+              <span className="truncate">
+                Offline mode active. Offline-saved videos remain playable.
+              </span>
+            </div>
+            <div className="flex shrink-0 items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setOfflineOnly(true);
+                  setActiveView("library");
+                  void refreshLibrary();
+                }}
+                className="rounded-lg border border-amber-400/40 bg-black/50 px-2.5 py-1 text-[11px] font-medium text-amber-100 hover:bg-black/80"
+              >
+                Browse Offline Videos
+              </button>
+              <button
+                type="button"
+                onClick={() => setOfflineBannerDismissed(true)}
+                aria-label="Dismiss offline banner"
+                className="rounded-lg p-1 text-amber-200 hover:text-white"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
 
         {clipboardOffer && (
-          <div className="mx-4 mt-3 flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-neon-violet/35 bg-surface-1 px-3.5 py-2.5 text-xs">
+          <div className="mx-4 mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/[0.1] bg-surface-1 px-3.5 py-2 text-xs">
             <div className="flex min-w-0 items-center gap-2">
-              <Bell className="h-4 w-4 shrink-0 text-neon-violet" />
-              <span
-                className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
-                  PLATFORM_BADGE_CLASSES[clipboardOffer.platform]
-                }`}
-              >
-                {PLATFORM_LABELS[clipboardOffer.platform]}
-              </span>
+              <Bell className="h-3.5 w-3.5 shrink-0 text-neon-blue" />
+              <PlatformTag platform={clipboardOffer.platform} />
               <span className="truncate font-mono text-[11px] text-slate-300">
                 {clipboardOffer.url}
               </span>
@@ -176,9 +265,9 @@ function App() {
                   setDismissedClipboardUrl(target);
                   void resolveAndPlay(target, "Clipboard");
                 }}
-                className="rounded-lg bg-neon-violet/25 px-2.5 py-1 text-[11px] font-semibold text-purple-100 hover:bg-neon-violet/35"
+                className="rounded-lg bg-neon-blue px-2.5 py-1 text-[11px] font-semibold text-white hover:brightness-110"
               >
-                Play Detected Link
+                Play Copied Link
               </button>
               <button
                 type="button"
@@ -195,7 +284,7 @@ function App() {
           </div>
         )}
 
-        <main className="flex min-w-0 flex-1 flex-col">
+        <main className="safe-px flex min-w-0 flex-1 flex-col">
           {activeView === "feed" && <VerticalFeedPlayer />}
           {activeView === "library" && <LibraryView />}
           {activeView === "collections" && <CollectionsView />}

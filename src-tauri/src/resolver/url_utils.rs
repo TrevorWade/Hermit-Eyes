@@ -25,9 +25,9 @@ pub struct OgMetadata {
 pub fn extract_first_url(raw: &str) -> Option<String> {
     let re = Regex::new(r#"https?://[^\s<>"'`]+"#).ok()?;
     for mat in re.find_iter(raw) {
-        let trimmed = mat
-            .as_str()
-            .trim_end_matches(|c: char| matches!(c, '.' | ',' | ')' | ']' | '}' | ';' | ':' | '!' | '?' | '\'' | '"'));
+        let trimmed = mat.as_str().trim_end_matches([
+            '.', ',', ')', ']', '}', ';', ':', '!', '?', '\'', '"',
+        ]);
         if let Ok(parsed) = Url::parse(trimmed) {
             if matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some() {
                 return Some(parsed.to_string());
@@ -194,6 +194,22 @@ pub fn default_browser_headers() -> HeaderMap {
     headers
 }
 
+pub fn classify_reqwest_error(context: &str, err: &reqwest::Error) -> ResolverError {
+    if err.is_connect() || err.is_timeout() {
+        ResolverError::OfflineOrNetwork(format!("{context}: {err}"))
+    } else {
+        ResolverError::NetworkError(format!("{context}: {err}"))
+    }
+}
+
+pub fn classify_http_status(status: u16, detail: &str) -> Option<ResolverError> {
+    match status {
+        429 => Some(ResolverError::RateLimited(detail.to_string())),
+        401 | 403 | 404 | 410 => Some(ResolverError::PrivateOrRemoved(detail.to_string())),
+        _ => None,
+    }
+}
+
 pub fn build_http_client(
     cookie_jar: Option<Arc<Jar>>,
     redirect_trail: Option<Arc<Mutex<Vec<String>>>>,
@@ -245,14 +261,14 @@ pub async fn follow_redirects_with_body(
         .headers(headers)
         .send()
         .await
-        .map_err(|e| ResolverError::NetworkError(format!("GET {url} failed: {e}")))?;
+        .map_err(|e| classify_reqwest_error(&format!("GET {url} failed"), &e))?;
 
     let status = response.status().as_u16();
     let final_url = response.url().clone();
     let body = response
         .text()
         .await
-        .map_err(|e| ResolverError::NetworkError(format!("reading body from {final_url} failed: {e}")))?;
+        .map_err(|e| classify_reqwest_error(&format!("reading body from {final_url} failed"), &e))?;
 
     let mut chain = if let Some(trail) = redirect_trail {
         trail.lock().map(|g| g.clone()).unwrap_or_default()
@@ -353,5 +369,22 @@ mod tests {
         assert_eq!(meta.image.as_deref(), Some("https://cdn.example.com/thumb.jpg"));
         assert_eq!(meta.video.as_deref(), Some("https://cdn.example.com/video.mp4"));
         assert_eq!(meta.html_title.as_deref(), Some("Fallback Page Title"));
+    }
+
+    #[test]
+    fn classifies_http_error_statuses() {
+        assert!(matches!(
+            classify_http_status(404, "missing"),
+            Some(ResolverError::PrivateOrRemoved(_))
+        ));
+        assert!(matches!(
+            classify_http_status(410, "gone"),
+            Some(ResolverError::PrivateOrRemoved(_))
+        ));
+        assert!(matches!(
+            classify_http_status(429, "throttled"),
+            Some(ResolverError::RateLimited(_))
+        ));
+        assert!(classify_http_status(200, "ok").is_none());
     }
 }

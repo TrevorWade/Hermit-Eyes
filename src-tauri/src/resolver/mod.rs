@@ -273,6 +273,7 @@ impl LinkResolver {
             last_watched_at: None,
             last_position_secs: 0.0,
             collection_ids: Vec::new(),
+            already_in_library: false,
             diagnostics,
         };
 

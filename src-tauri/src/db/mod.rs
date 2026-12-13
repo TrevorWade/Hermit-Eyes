@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::Path;
+use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
@@ -63,6 +64,12 @@ pub struct UpsertVideoInput {
     pub duration_secs: Option<f64>,
     pub embed_url: String,
     pub created_at: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct UpsertVideoOutcome {
+    pub record: VideoRecord,
+    pub already_existed: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -168,6 +175,13 @@ impl Database {
     }
 
     pub fn upsert_resolved_video(&self, input: &UpsertVideoInput) -> Result<VideoRecord, DbError> {
+        Ok(self.upsert_resolved_video_with_status(input)?.record)
+    }
+
+    pub fn upsert_resolved_video_with_status(
+        &self,
+        input: &UpsertVideoInput,
+    ) -> Result<UpsertVideoOutcome, DbError> {
         let mut conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
         let tx = conn.transaction()?;
 
@@ -179,6 +193,7 @@ impl Database {
             )
             .optional()?;
 
+        let already_existed = existing_id.is_some();
         let target_id = if let Some(id) = existing_id {
             tx.execute(
                 "UPDATE videos SET
@@ -238,8 +253,28 @@ impl Database {
         };
 
         tx.commit()?;
-        fetch_video_by_id_conn(&conn, &target_id)?
-            .ok_or_else(|| DbError::NotFound(target_id))
+        let record = fetch_video_by_id_conn(&conn, &target_id)?
+            .ok_or_else(|| DbError::NotFound(target_id))?;
+        Ok(UpsertVideoOutcome {
+            record,
+            already_existed,
+        })
+    }
+
+    pub fn get_video_by_any_url(&self, raw_url: &str) -> Result<Option<VideoRecord>, DbError> {
+        let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        let sql = format!(
+            "SELECT {VIDEO_SELECT_COLUMNS} FROM videos v
+             WHERE v.canonical_url = ?1 OR v.original_url = ?1
+             LIMIT 1"
+        );
+        let record = conn.query_row(&sql, params![raw_url], map_video_row).optional()?;
+        if let Some(mut rec) = record {
+            rec.collection_ids = load_collection_ids_for_video(&conn, &rec.id)?;
+            Ok(Some(rec))
+        } else {
+            Ok(None)
+        }
     }
 
     pub fn get_video(&self, video_id: &str) -> Result<Option<VideoRecord>, DbError> {
@@ -430,19 +465,35 @@ impl Database {
 
         let latest_history: Option<(i64, String, i64, i64)> = tx
             .query_row(
-                "SELECT id, video_id, watched_at, completed FROM watch_history ORDER BY id DESC LIMIT 1",
+                "SELECT id, video_id, watched_at, completed FROM watch_history ORDER BY watched_at DESC, id DESC LIMIT 1",
                 [],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .optional()?;
 
-        let should_coalesce = matches!(
+        let is_consecutive_same = matches!(
+            latest_history,
+            Some((_, ref last_vid, _, _)) if last_vid == video_id
+        );
+        let is_subminute_tick = matches!(
             latest_history,
             Some((_, ref last_vid, last_ts, _))
                 if last_vid == video_id && now.saturating_sub(last_ts) < 60
         );
 
-        if let Some((hist_id, _, _, prev_completed)) = latest_history.filter(|_| should_coalesce) {
+        let recent_same_video: Option<(i64, i64, i64)> = tx
+            .query_row(
+                "SELECT id, watched_at, completed FROM watch_history
+                 WHERE video_id = ?1
+                 ORDER BY watched_at DESC, id DESC
+                 LIMIT 1",
+                params![video_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+
+        let dedup_window_secs = 1800;
+        if let Some((hist_id, _, _, prev_completed)) = latest_history.filter(|_| is_consecutive_same) {
             let next_completed = if completed || prev_completed != 0 { 1 } else { 0 };
             tx.execute(
                 "UPDATE watch_history SET watched_at = ?1, completed = ?2 WHERE id = ?3",
@@ -452,7 +503,25 @@ impl Database {
                 "UPDATE videos
                  SET last_position_secs = ?1,
                      last_watched_at = ?2,
-                     last_accessed_at = ?2
+                     last_accessed_at = ?2,
+                     watch_count = watch_count + ?3
+                 WHERE id = ?4",
+                params![safe_pos, now, if is_subminute_tick { 0 } else { 1 }, video_id],
+            )?;
+        } else if let Some((hist_id, _, prev_completed)) = recent_same_video
+            .filter(|(_, last_ts, _)| now.saturating_sub(*last_ts) < dedup_window_secs)
+        {
+            let next_completed = if completed || prev_completed != 0 { 1 } else { 0 };
+            tx.execute(
+                "UPDATE watch_history SET watched_at = ?1, completed = ?2 WHERE id = ?3",
+                params![now, next_completed, hist_id],
+            )?;
+            tx.execute(
+                "UPDATE videos
+                 SET last_position_secs = ?1,
+                     last_watched_at = ?2,
+                     last_accessed_at = ?2,
+                     watch_count = watch_count + 1
                  WHERE id = ?3",
                 params![safe_pos, now, video_id],
             )?;
@@ -636,7 +705,7 @@ impl Database {
         let color = accent_color
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or("#38BDF8")
+            .unwrap_or("#2F91EB")
             .to_string();
         let normalized_icon = icon
             .map(str::trim)
@@ -1038,7 +1107,7 @@ fn map_video_row(row: &Row<'_>) -> rusqlite::Result<VideoRecord> {
 
 fn map_video_row_offset(row: &Row<'_>, offset: usize) -> rusqlite::Result<VideoRecord> {
     let platform_str: String = row.get(offset + 1)?;
-    let platform = Platform::from_str(&platform_str).ok_or_else(|| {
+    let platform = Platform::from_str(&platform_str).map_err(|()| {
         rusqlite::Error::FromSqlConversionFailure(
             offset + 1,
             rusqlite::types::Type::Text,
@@ -1308,7 +1377,8 @@ mod tests {
 
         db.set_video_collections("v1", &[favs.id.clone(), edits.id.clone()])
             .unwrap();
-        db.set_video_collections("v2", &[favs.id.clone()]).unwrap();
+        db.set_video_collections("v2", std::slice::from_ref(&favs.id))
+            .unwrap();
 
         let summaries = db.list_collections().unwrap();
         assert_eq!(summaries.len(), 2);
@@ -1376,23 +1446,66 @@ mod tests {
         assert_eq!(v1_after.watch_count, 1);
         assert!((v1_after.last_position_secs - 12.0).abs() < 0.001);
 
-        // Watching a different video and coming back creates distinct history entries.
+        // Watching a different video and coming back within 30 minutes deduplicates the history row.
         db.update_video_progress_at("v2", 8.0, false, 1_700_000_030)
             .unwrap();
-        let v1_again = db
+        let v1_within_window = db
             .update_video_progress_at("v1", 2.0, false, 1_700_000_120)
             .unwrap();
-        assert_eq!(v1_again.watch_count, 2);
+        assert_eq!(v1_within_window.watch_count, 2);
+        let history_deduped = db.list_watch_history(20, 0).unwrap();
+        assert_eq!(history_deduped.len(), 2);
+        assert_eq!(history_deduped[0].video_id, "v1");
+        assert!(history_deduped[0].completed);
+        assert_eq!(history_deduped[1].video_id, "v2");
+
+        // Watching a third video and returning after 30 minutes creates a new history entry.
+        db.update_video_progress_at("v2", 10.0, true, 1_700_002_000)
+            .unwrap();
+        let v1_after_window = db
+            .update_video_progress_at("v1", 4.0, false, 1_700_002_100)
+            .unwrap();
+        assert_eq!(v1_after_window.watch_count, 3);
 
         let history = db.list_watch_history(20, 0).unwrap();
-        assert_eq!(history.len(), 3);
+        assert_eq!(history.len(), 4);
         assert_eq!(history[0].video_id, "v1");
         assert_eq!(history[1].video_id, "v2");
         assert_eq!(history[2].video_id, "v1");
-        assert!(history[2].completed);
+        assert_eq!(history[3].video_id, "v2");
 
-        assert_eq!(db.clear_watch_history().unwrap(), 3);
+        assert_eq!(db.clear_watch_history().unwrap(), 4);
         assert!(db.list_watch_history(20, 0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn videos_duplicate_upsert_reports_already_existed() {
+        let db = Database::open_in_memory().unwrap();
+        let first = db
+            .upsert_resolved_video_with_status(&sample_input(
+                "v1",
+                Platform::Instagram,
+                "https://www.instagram.com/reel/Dup123/",
+                "Original Clip",
+                None,
+                None,
+            ))
+            .unwrap();
+        assert!(!first.already_existed);
+
+        let second = db
+            .upsert_resolved_video_with_status(&sample_input(
+                "v2",
+                Platform::Instagram,
+                "https://www.instagram.com/reel/Dup123/",
+                "Original Clip",
+                None,
+                None,
+            ))
+            .unwrap();
+        assert!(second.already_existed);
+        assert_eq!(second.record.id, "v1");
+        assert_eq!(db.list_videos(None, None, 20, 0).unwrap().len(), 1);
     }
 
     #[test]
