@@ -1,0 +1,259 @@
+use std::future::Future;
+use std::pin::Pin;
+
+use regex::Regex;
+use reqwest::header::{HeaderName, HeaderValue, REFERER};
+use url::Url;
+
+use crate::models::{Platform, ResolveDiagnostics, ResolverError};
+use crate::resolver::url_utils::{
+    default_browser_headers, encode_url_component, extract_og_meta, follow_redirects_with_body,
+    unescape_json_url, DESKTOP_CHROME_UA,
+};
+use crate::resolver::{ExtractedStream, ExtractedVideo, PlatformExtractor, ResolveContext};
+
+pub struct FacebookExtractor;
+
+#[derive(Debug, Default)]
+pub(crate) struct FacebookParsed {
+    pub title: Option<String>,
+    pub author_name: Option<String>,
+    pub thumbnail_url: Option<String>,
+    pub duration_secs: Option<f64>,
+    pub video_url: Option<String>,
+    pub video_id: Option<String>,
+}
+
+impl PlatformExtractor for FacebookExtractor {
+    fn platform(&self) -> Platform {
+        Platform::FacebookReels
+    }
+
+    fn extract<'a>(
+        &'a self,
+        ctx: &'a ResolveContext<'a>,
+    ) -> Pin<Box<dyn Future<Output = Result<ExtractedVideo, ResolverError>> + Send + 'a>> {
+        Box::pin(async move {
+            let mut notes = Vec::new();
+            let mut headers = default_browser_headers();
+            headers.insert(REFERER, HeaderValue::from_static("https://www.facebook.com/"));
+            for (k, v) in [
+                ("sec-fetch-mode", "navigate"),
+                ("sec-fetch-site", "none"),
+                ("sec-fetch-dest", "document"),
+                ("sec-fetch-user", "?1"),
+            ] {
+                if let (Ok(name), Ok(val)) = (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(v)) {
+                    headers.insert(name, val);
+                }
+            }
+
+            let (final_url, redirect_chain, status, html) = follow_redirects_with_body(
+                ctx.client,
+                ctx.original_url,
+                headers,
+                Some(ctx.redirect_trail),
+            )
+            .await?;
+
+            notes.push(format!("resolved Facebook page status={status} url={final_url}"));
+
+            let parsed = parse_facebook_html(&html);
+            let og = extract_og_meta(&html);
+
+            let video_id = extract_facebook_reel_id(&final_url)
+                .or_else(|| parsed.video_id.clone())
+                .or_else(|| {
+                    og.url
+                        .as_deref()
+                        .and_then(|u| Url::parse(u).ok())
+                        .and_then(|u| extract_facebook_reel_id(&u))
+                })
+                .unwrap_or_else(|| fallback_fb_id(&final_url));
+
+            let canonical_url = if video_id.chars().all(|c| c.is_ascii_digit()) && !video_id.is_empty() {
+                format!("https://www.facebook.com/reel/{video_id}")
+            } else {
+                strip_tracking_query(&final_url)
+            };
+
+            let embed_url = format!(
+                "https://www.facebook.com/plugins/video.php?href={}&show_text=false&autoplay=true",
+                encode_url_component(&canonical_url)
+            );
+
+            let title = parsed
+                .title
+                .or(og.title)
+                .or(og.description)
+                .or(og.html_title)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| format!("Facebook Reel {video_id}"));
+
+            let thumbnail_url = parsed.thumbnail_url.or(og.image);
+
+            let direct_stream = parsed.video_url.map(|stream_url| {
+                notes.push("extracted Facebook native HD/SD stream URL".to_string());
+                ExtractedStream {
+                    url: stream_url,
+                    headers: vec![
+                        ("User-Agent".to_string(), DESKTOP_CHROME_UA.to_string()),
+                        ("Referer".to_string(), "https://www.facebook.com/".to_string()),
+                    ],
+                    content_type: Some("video/mp4".to_string()),
+                }
+            });
+
+            if direct_stream.is_none() {
+                notes.push("no browser_native_*_url in HTML; using Facebook plugins/video.php embed fallback".to_string());
+            }
+
+            Ok(ExtractedVideo {
+                canonical_url,
+                platform_video_id: video_id,
+                title,
+                author_name: parsed.author_name,
+                author_handle: None,
+                thumbnail_url,
+                duration_secs: parsed.duration_secs,
+                direct_stream,
+                embed_url,
+                diagnostics: ResolveDiagnostics {
+                    redirect_chain,
+                    extractor_notes: notes,
+                    http_status: Some(status),
+                    direct_stream_found: false,
+                },
+            })
+        })
+    }
+}
+
+pub fn extract_facebook_reel_id(url: &Url) -> Option<String> {
+    let re = Regex::new(r"/(?:reel|reels|videos)/(\d+)").ok()?;
+    if let Some(cap) = re.captures(url.path()) {
+        return cap.get(1).map(|m| m.as_str().to_string());
+    }
+    for (k, v) in url.query_pairs() {
+        if k == "v" && v.chars().all(|c| c.is_ascii_digit()) && !v.is_empty() {
+            return Some(v.to_string());
+        }
+    }
+    None
+}
+
+fn fallback_fb_id(url: &Url) -> String {
+    url.path()
+        .trim_matches('/')
+        .replace('/', "_")
+        .chars()
+        .take(40)
+        .collect()
+}
+
+fn strip_tracking_query(url: &Url) -> String {
+    let mut cleaned = url.clone();
+    cleaned.set_query(None);
+    cleaned.set_fragment(None);
+    cleaned.to_string()
+}
+
+pub(crate) fn parse_facebook_html(html: &str) -> FacebookParsed {
+    let mut out = FacebookParsed::default();
+    let og = extract_og_meta(html);
+
+    let stream_patterns = [
+        r#""browser_native_hd_url"\s*:\s*"([^"]+)""#,
+        r#""playable_url_quality_hd"\s*:\s*"([^"]+)""#,
+        r#""browser_native_sd_url"\s*:\s*"([^"]+)""#,
+        r#""playable_url"\s*:\s*"([^"]+)""#,
+    ];
+
+    for pat in stream_patterns {
+        if let Ok(re) = Regex::new(pat) {
+            if let Some(cap) = re.captures(html) {
+                if let Some(m) = cap.get(1) {
+                    let candidate = unescape_json_url(m.as_str());
+                    if candidate.starts_with("http") {
+                        out.video_url = Some(candidate);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if out.video_url.is_none() {
+        out.video_url = og.video.map(|v| unescape_json_url(&v));
+    }
+
+    if let Ok(re) = Regex::new(r#""video_id"\s*:\s*"(\d+)""#) {
+        if let Some(cap) = re.captures(html) {
+            out.video_id = cap.get(1).map(|m| m.as_str().to_string());
+        }
+    }
+
+    if let Ok(re) = Regex::new(r#""playable_duration_in_ms"\s*:\s*(\d+)"#) {
+        if let Some(cap) = re.captures(html) {
+            if let Some(ms) = cap.get(1).and_then(|m| m.as_str().parse::<f64>().ok()) {
+                out.duration_secs = Some((ms / 1000.0 * 10.0).round() / 10.0);
+            }
+        }
+    }
+
+    if let Ok(re) = Regex::new(r#""owner"\s*:\s*\{[^}]*?"name"\s*:\s*"([^"]+)""#) {
+        if let Some(cap) = re.captures(html) {
+            out.author_name = cap.get(1).map(|m| m.as_str().to_string());
+        }
+    }
+
+    out.thumbnail_url = og.image;
+    out.title = og.title.or(og.description);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_facebook_reel_ids() {
+        let u1 = Url::parse("https://www.facebook.com/reel/123456789012345/?mibextid=rS40aB7S9Ucbxw6v").unwrap();
+        assert_eq!(extract_facebook_reel_id(&u1).as_deref(), Some("123456789012345"));
+
+        let u2 = Url::parse("https://m.facebook.com/watch/?v=998877665544").unwrap();
+        assert_eq!(extract_facebook_reel_id(&u2).as_deref(), Some("998877665544"));
+    }
+
+    #[test]
+    fn parses_facebook_native_hd_fixture() {
+        let fixture = r#"
+        <!doctype html>
+        <html>
+          <head>
+            <meta property="og:title" content="Neon City Timelapse Reel" />
+            <meta property="og:image" content="https://scontent.xx.fbcdn.net/thumb.jpg" />
+          </head>
+          <body>
+            <script>
+              {"video_id":"123456789012345","playable_duration_in_ms":15400,"owner":{"name":"Hermit Visuals"},"browser_native_sd_url":"https:\/\/video.xx.fbcdn.net\/sd.mp4","browser_native_hd_url":"https:\/\/video.xx.fbcdn.net\/hd.mp4?oe=123\u0026efg=456"}
+            </script>
+          </body>
+        </html>
+        "#;
+
+        let parsed = parse_facebook_html(fixture);
+        assert_eq!(parsed.video_id.as_deref(), Some("123456789012345"));
+        assert_eq!(parsed.duration_secs, Some(15.4));
+        assert_eq!(parsed.author_name.as_deref(), Some("Hermit Visuals"));
+        assert_eq!(parsed.title.as_deref(), Some("Neon City Timelapse Reel"));
+        assert_eq!(
+            parsed.thumbnail_url.as_deref(),
+            Some("https://scontent.xx.fbcdn.net/thumb.jpg")
+        );
+        assert_eq!(
+            parsed.video_url.as_deref(),
+            Some("https://video.xx.fbcdn.net/hd.mp4?oe=123&efg=456")
+        );
+    }
+}

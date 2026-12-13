@@ -1,0 +1,338 @@
+use std::future::Future;
+use std::pin::Pin;
+
+use regex::Regex;
+use reqwest::header::{HeaderValue, REFERER};
+use scraper::{Html, Selector};
+use url::Url;
+
+use crate::models::{Platform, ResolveDiagnostics, ResolverError};
+use crate::resolver::url_utils::{
+    default_browser_headers, extract_og_meta, follow_redirects_with_body, unescape_json_url,
+    DESKTOP_CHROME_UA,
+};
+use crate::resolver::{ExtractedStream, ExtractedVideo, PlatformExtractor, ResolveContext};
+
+pub struct InstagramExtractor;
+
+#[derive(Debug, Default)]
+pub(crate) struct InstagramParsed {
+    pub title: Option<String>,
+    pub author_handle: Option<String>,
+    pub thumbnail_url: Option<String>,
+    pub video_url: Option<String>,
+}
+
+impl PlatformExtractor for InstagramExtractor {
+    fn platform(&self) -> Platform {
+        Platform::Instagram
+    }
+
+    fn extract<'a>(
+        &'a self,
+        ctx: &'a ResolveContext<'a>,
+    ) -> Pin<Box<dyn Future<Output = Result<ExtractedVideo, ResolverError>> + Send + 'a>> {
+        Box::pin(async move {
+            let mut notes = Vec::new();
+            let mut redirect_chain = vec![ctx.original_url.to_string()];
+            let mut resolved_url = ctx.parsed_url.clone();
+
+            if extract_instagram_target(&resolved_url).is_none() {
+                let (final_url, chain, status, _body) = follow_redirects_with_body(
+                    ctx.client,
+                    ctx.original_url,
+                    default_browser_headers(),
+                    Some(ctx.redirect_trail),
+                )
+                .await?;
+                redirect_chain = chain;
+                resolved_url = final_url;
+                notes.push(format!("followed share redirect status={status} url={resolved_url}"));
+            }
+
+            let (kind, code) = extract_instagram_target(&resolved_url).ok_or_else(|| {
+                ResolverError::ParseError(format!(
+                    "Could not extract Instagram reel/post shortcode from {resolved_url}"
+                ))
+            })?;
+
+            let canonical_url = format!("https://www.instagram.com/{kind}/{code}/");
+            let captioned_url = format!("https://www.instagram.com/{kind}/{code}/embed/captioned/");
+            let embed_url = format!("https://www.instagram.com/{kind}/{code}/embed/");
+
+            let mut headers = default_browser_headers();
+            headers.insert(
+                REFERER,
+                HeaderValue::from_static("https://www.instagram.com/"),
+            );
+
+            let mut last_status = None;
+            let mut parsed = InstagramParsed::default();
+
+            match follow_redirects_with_body(ctx.client, &captioned_url, headers.clone(), None).await
+            {
+                Ok((_url, _chain, status, html)) => {
+                    last_status = Some(status);
+                    notes.push(format!("embed/captioned status={status}"));
+                    parsed = parse_instagram_embed_html(&html);
+                }
+                Err(err) => {
+                    notes.push(format!("embed/captioned fetch failed: {err}"));
+                }
+            }
+
+            if parsed.video_url.is_none() || parsed.thumbnail_url.is_none() || parsed.title.is_none()
+            {
+                if let Ok((_url, _chain, status, html)) =
+                    follow_redirects_with_body(ctx.client, &canonical_url, headers, None).await
+                {
+                    if last_status.is_none() {
+                        last_status = Some(status);
+                    }
+                    notes.push(format!("canonical page fallback status={status}"));
+                    let og = extract_og_meta(&html);
+                    let page_parsed = parse_instagram_embed_html(&html);
+                    if parsed.video_url.is_none() {
+                        parsed.video_url = page_parsed.video_url.or_else(|| og.video.map(|v| unescape_json_url(&v)));
+                    }
+                    if parsed.thumbnail_url.is_none() {
+                        parsed.thumbnail_url = page_parsed.thumbnail_url.or(og.image);
+                    }
+                    if parsed.title.is_none() {
+                        parsed.title = page_parsed.title.or(og.description).or(og.title);
+                    }
+                    if parsed.author_handle.is_none() {
+                        parsed.author_handle = page_parsed.author_handle;
+                    }
+                }
+            }
+
+            let title = parsed
+                .title
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| format!("Instagram {} {code}", if kind == "reel" { "Reel" } else { "Post" }));
+
+            let author_name = parsed
+                .author_handle
+                .as_ref()
+                .map(|h| format!("@{h}"));
+
+            let direct_stream = parsed.video_url.map(|stream_url| {
+                notes.push("extracted Instagram direct video_url".to_string());
+                ExtractedStream {
+                    url: stream_url,
+                    headers: vec![
+                        ("User-Agent".to_string(), DESKTOP_CHROME_UA.to_string()),
+                        ("Referer".to_string(), "https://www.instagram.com/".to_string()),
+                    ],
+                    content_type: Some("video/mp4".to_string()),
+                }
+            });
+
+            if direct_stream.is_none() {
+                notes.push("no direct video_url in embed payload; using Instagram /embed/ fallback".to_string());
+            }
+
+            Ok(ExtractedVideo {
+                canonical_url,
+                platform_video_id: code,
+                title,
+                author_name,
+                author_handle: parsed.author_handle,
+                thumbnail_url: parsed.thumbnail_url,
+                duration_secs: None,
+                direct_stream,
+                embed_url,
+                diagnostics: ResolveDiagnostics {
+                    redirect_chain,
+                    extractor_notes: notes,
+                    http_status: last_status,
+                    direct_stream_found: false,
+                },
+            })
+        })
+    }
+}
+
+pub fn extract_instagram_target(url: &Url) -> Option<(&'static str, String)> {
+    let segments: Vec<&str> = url
+        .path_segments()
+        .map(|s| s.filter(|x| !x.is_empty()).collect())
+        .unwrap_or_default();
+
+    if segments.len() >= 2 {
+        let kind = match segments[0] {
+            "reel" | "reels" => Some("reel"),
+            "p" => Some("p"),
+            "tv" => Some("tv"),
+            _ => None,
+        };
+        if let Some(k) = kind {
+            let code = segments[1].trim();
+            if !code.is_empty() && code != "share" {
+                return Some((k, code.to_string()));
+            }
+        }
+    }
+
+    if segments.len() >= 3 && segments[0] == "share" {
+        let kind = match segments[1] {
+            "reel" | "reels" => Some("reel"),
+            "p" => Some("p"),
+            _ => None,
+        };
+        if let Some(k) = kind {
+            let candidate = segments[2].trim();
+            if candidate.len() >= 8 && !candidate.starts_with("BA") {
+                return Some((k, candidate.to_string()));
+            }
+        }
+    }
+
+    None
+}
+
+pub(crate) fn parse_instagram_embed_html(html: &str) -> InstagramParsed {
+    let mut out = InstagramParsed::default();
+    let og = extract_og_meta(html);
+
+    let video_patterns = [
+        r#""video_url"\s*:\s*"([^"]+)""#,
+        r#"\\"video_url\\"\s*:\s*\\"([^\\]+)\\""#,
+        r#""video_versions"\s*:\s*\[\s*\{[^}]*?"url"\s*:\s*"([^"]+)""#,
+    ];
+
+    for pat in video_patterns {
+        if let Ok(re) = Regex::new(pat) {
+            if let Some(cap) = re.captures(html) {
+                if let Some(m) = cap.get(1) {
+                    let candidate = unescape_json_url(m.as_str());
+                    if candidate.starts_with("http") {
+                        out.video_url = Some(candidate);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if out.video_url.is_none() {
+        out.video_url = og.video.map(|v| unescape_json_url(&v));
+    }
+
+    if let Ok(re) = Regex::new(r#""username"\s*:\s*"([A-Za-z0-9._]+)""#) {
+        if let Some(cap) = re.captures(html) {
+            out.author_handle = cap.get(1).map(|m| m.as_str().to_string());
+        }
+    }
+
+    if let Ok(re) = Regex::new(r#""display_url"\s*:\s*"([^"]+)""#) {
+        if let Some(cap) = re.captures(html) {
+            if let Some(m) = cap.get(1) {
+                let candidate = unescape_json_url(m.as_str());
+                if candidate.starts_with("http") {
+                    out.thumbnail_url = Some(candidate);
+                }
+            }
+        }
+    }
+
+    let doc = Html::parse_document(html);
+
+    if out.author_handle.is_none() {
+        if let Ok(sel) = Selector::parse(".UsernameText") {
+            if let Some(el) = doc.select(&sel).next() {
+                let handle = el.text().collect::<String>().trim().to_string();
+                if !handle.is_empty() {
+                    out.author_handle = Some(handle.trim_start_matches('@').to_string());
+                }
+            }
+        }
+    }
+
+    if let Ok(sel) = Selector::parse(".Caption") {
+        if let Some(el) = doc.select(&sel).next() {
+            let text = el.text().collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ");
+            if !text.is_empty() {
+                out.title = Some(text);
+            }
+        }
+    }
+
+    if out.thumbnail_url.is_none() {
+        if let Ok(sel) = Selector::parse("img.EmbeddedMediaImage") {
+            if let Some(el) = doc.select(&sel).next() {
+                if let Some(src) = el.value().attr("src") {
+                    out.thumbnail_url = Some(unescape_json_url(src));
+                }
+            }
+        }
+    }
+
+    if out.thumbnail_url.is_none() {
+        out.thumbnail_url = og.image;
+    }
+
+    if out.title.is_none() {
+        out.title = og.description.or(og.title);
+    }
+
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_instagram_shortcodes() {
+        let u1 = Url::parse("https://www.instagram.com/reel/C8xK9w2vQ1y/?igsh=abc").unwrap();
+        assert_eq!(
+            extract_instagram_target(&u1),
+            Some(("reel", "C8xK9w2vQ1y".to_string()))
+        );
+
+        let u2 = Url::parse("https://www.instagram.com/reels/C8xK9w2vQ1y/").unwrap();
+        assert_eq!(
+            extract_instagram_target(&u2),
+            Some(("reel", "C8xK9w2vQ1y".to_string()))
+        );
+
+        let u3 = Url::parse("https://www.instagram.com/p/C7abcXYZ123/").unwrap();
+        assert_eq!(
+            extract_instagram_target(&u3),
+            Some(("p", "C7abcXYZ123".to_string()))
+        );
+    }
+
+    #[test]
+    fn parses_instagram_captioned_embed_fixture() {
+        let fixture = r#"
+        <!doctype html>
+        <html>
+          <body>
+            <div class="Header">
+              <span class="UsernameText">cosmic.creator</span>
+            </div>
+            <img class="EmbeddedMediaImage" src="https://scontent.cdninstagram.com/v/thumb.jpg?a=1&amp;b=2" />
+            <div class="Caption">Night sky animation test #shorts</div>
+            <script>
+              window.__additionalDataLoaded('extra', {"shortcode_media":{"video_url":"https:\/\/scontent.cdninstagram.com\/v\/reel.mp4?oe=abc\u0026oh=xyz","display_url":"https:\/\/scontent.cdninstagram.com\/v\/disp.jpg"}});
+            </script>
+          </body>
+        </html>
+        "#;
+
+        let parsed = parse_instagram_embed_html(fixture);
+        assert_eq!(parsed.author_handle.as_deref(), Some("cosmic.creator"));
+        assert_eq!(parsed.title.as_deref(), Some("Night sky animation test #shorts"));
+        assert_eq!(
+            parsed.thumbnail_url.as_deref(),
+            Some("https://scontent.cdninstagram.com/v/disp.jpg")
+        );
+        assert_eq!(
+            parsed.video_url.as_deref(),
+            Some("https://scontent.cdninstagram.com/v/reel.mp4?oe=abc&oh=xyz")
+        );
+    }
+}

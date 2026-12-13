@@ -1,0 +1,340 @@
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use regex::Regex;
+use reqwest::cookie::{CookieStore, Jar};
+use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, ACCEPT_LANGUAGE, USER_AGENT};
+use reqwest::redirect::Policy;
+use scraper::{Html, Selector};
+use url::Url;
+
+use crate::models::{Platform, ResolverError};
+
+pub const DESKTOP_CHROME_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+#[derive(Debug, Clone, Default)]
+pub struct OgMetadata {
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub image: Option<String>,
+    pub video: Option<String>,
+    pub url: Option<String>,
+    pub html_title: Option<String>,
+}
+
+pub fn extract_first_url(raw: &str) -> Option<String> {
+    let re = Regex::new(r#"https?://[^\s<>"'`]+"#).ok()?;
+    for mat in re.find_iter(raw) {
+        let trimmed = mat
+            .as_str()
+            .trim_end_matches(|c: char| matches!(c, '.' | ',' | ')' | ']' | '}' | ';' | ':' | '!' | '?' | '\'' | '"'));
+        if let Ok(parsed) = Url::parse(trimmed) {
+            if matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some() {
+                return Some(parsed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn host_matches(host: &str, domain: &str) -> bool {
+    host == domain || host.ends_with(&format!(".{domain}"))
+}
+
+pub fn detect_platform(url: &Url) -> Option<Platform> {
+    let host = url.host_str()?.to_ascii_lowercase();
+
+    if host_matches(&host, "tiktok.com") {
+        return Some(Platform::TikTok);
+    }
+    if host_matches(&host, "instagram.com")
+        || host_matches(&host, "instagr.am")
+        || host_matches(&host, "ddinstagram.com")
+    {
+        return Some(Platform::Instagram);
+    }
+    if host_matches(&host, "youtube.com")
+        || host_matches(&host, "youtu.be")
+        || host_matches(&host, "youtube-nocookie.com")
+    {
+        return Some(Platform::YouTubeShorts);
+    }
+    if host_matches(&host, "facebook.com")
+        || host_matches(&host, "fb.watch")
+        || host_matches(&host, "fb.com")
+    {
+        return Some(Platform::FacebookReels);
+    }
+
+    None
+}
+
+pub fn is_short_redirect_url(url: &Url) -> bool {
+    let host = match url.host_str() {
+        Some(h) => h.to_ascii_lowercase(),
+        None => return false,
+    };
+    let path = url.path().to_ascii_lowercase();
+
+    if host == "vm.tiktok.com"
+        || host == "vt.tiktok.com"
+        || host == "t.tiktok.com"
+        || (host_matches(&host, "tiktok.com") && path.starts_with("/t/"))
+    {
+        return true;
+    }
+    if host_matches(&host, "fb.watch")
+        || (host_matches(&host, "facebook.com") && path.starts_with("/share/"))
+    {
+        return true;
+    }
+    if host_matches(&host, "instagr.am")
+        || (host_matches(&host, "instagram.com") && path.starts_with("/share/"))
+    {
+        return true;
+    }
+    if host == "youtu.be" {
+        return true;
+    }
+    false
+}
+
+pub fn unescape_json_url(raw: &str) -> String {
+    let mut out = raw
+        .replace(r"\/", "/")
+        .replace(r"\u002F", "/")
+        .replace(r"\u002f", "/")
+        .replace(r"\u0026", "&")
+        .replace(r"\u003D", "=")
+        .replace(r"\u003d", "=")
+        .replace(r"\u003F", "?")
+        .replace(r"\u003f", "?")
+        .replace(r"\u0025", "%")
+        .replace("&amp;", "&");
+    if out.starts_with("//") {
+        out = format!("https:{out}");
+    }
+    out
+}
+
+pub fn encode_url_component(input: &str) -> String {
+    url::form_urlencoded::byte_serialize(input.as_bytes()).collect()
+}
+
+pub fn extract_og_meta(html: &str) -> OgMetadata {
+    let document = Html::parse_document(html);
+    let mut meta = OgMetadata::default();
+
+    if let Ok(meta_sel) = Selector::parse("meta") {
+        for el in document.select(&meta_sel) {
+            let prop = el
+                .value()
+                .attr("property")
+                .or_else(|| el.value().attr("name"))
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let content = match el.value().attr("content") {
+                Some(c) if !c.trim().is_empty() => c.trim().to_string(),
+                _ => continue,
+            };
+
+            match prop.as_str() {
+                "og:title" => meta.title = Some(content),
+                "twitter:title" if meta.title.is_none() => meta.title = Some(content),
+                "og:description" | "description" if meta.description.is_none() => {
+                    meta.description = Some(content);
+                }
+                "og:image" | "twitter:image" if meta.image.is_none() => {
+                    meta.image = Some(content);
+                }
+                "og:video:secure_url" => meta.video = Some(content),
+                "og:video" if meta.video.is_none() => meta.video = Some(content),
+                "og:url" => meta.url = Some(content),
+                _ => {}
+            }
+        }
+    }
+
+    if let Ok(title_sel) = Selector::parse("title") {
+        if let Some(el) = document.select(&title_sel).next() {
+            let text = el.text().collect::<String>().trim().to_string();
+            if !text.is_empty() {
+                meta.html_title = Some(text);
+            }
+        }
+    }
+
+    meta
+}
+
+pub fn default_browser_headers() -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert(USER_AGENT, HeaderValue::from_static(DESKTOP_CHROME_UA));
+    headers.insert(
+        ACCEPT,
+        HeaderValue::from_static(
+            "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+        ),
+    );
+    headers.insert(
+        ACCEPT_LANGUAGE,
+        HeaderValue::from_static("en-US,en;q=0.9"),
+    );
+    headers
+}
+
+pub fn build_http_client(
+    cookie_jar: Option<Arc<Jar>>,
+    redirect_trail: Option<Arc<Mutex<Vec<String>>>>,
+) -> Result<reqwest::Client, ResolverError> {
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(12))
+        .timeout(Duration::from_secs(20))
+        .user_agent(DESKTOP_CHROME_UA);
+
+    if let Some(jar) = cookie_jar {
+        builder = builder.cookie_provider(jar);
+    }
+
+    if let Some(trail) = redirect_trail {
+        builder = builder.redirect(Policy::custom(move |attempt| {
+            if attempt.previous().len() >= 10 {
+                return attempt.stop();
+            }
+            if let Ok(mut guard) = trail.lock() {
+                guard.push(attempt.url().to_string());
+            }
+            attempt.follow()
+        }));
+    } else {
+        builder = builder.redirect(Policy::limited(10));
+    }
+
+    builder
+        .build()
+        .map_err(|e| ResolverError::NetworkError(format!("failed to build http client: {e}")))
+}
+
+pub async fn follow_redirects_with_body(
+    client: &reqwest::Client,
+    url: &str,
+    headers: HeaderMap,
+    redirect_trail: Option<&Arc<Mutex<Vec<String>>>>,
+) -> Result<(Url, Vec<String>, u16, String), ResolverError> {
+    if let Some(trail) = redirect_trail {
+        if let Ok(mut guard) = trail.lock() {
+            if guard.is_empty() {
+                guard.push(url.to_string());
+            }
+        }
+    }
+
+    let response = client
+        .get(url)
+        .headers(headers)
+        .send()
+        .await
+        .map_err(|e| ResolverError::NetworkError(format!("GET {url} failed: {e}")))?;
+
+    let status = response.status().as_u16();
+    let final_url = response.url().clone();
+    let body = response
+        .text()
+        .await
+        .map_err(|e| ResolverError::NetworkError(format!("reading body from {final_url} failed: {e}")))?;
+
+    let mut chain = if let Some(trail) = redirect_trail {
+        trail.lock().map(|g| g.clone()).unwrap_or_default()
+    } else {
+        vec![url.to_string()]
+    };
+
+    if chain.last().map(|s| s.as_str()) != Some(final_url.as_str()) {
+        chain.push(final_url.to_string());
+    }
+
+    Ok((final_url, chain, status, body))
+}
+
+pub fn collect_cookies_for_url(jar: &Jar, url_str: &str) -> Option<String> {
+    let parsed = Url::parse(url_str).ok()?;
+    let header_val = jar.cookies(&parsed)?;
+    let s = header_val.to_str().ok()?.trim().to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_first_url_from_share_copy() {
+        let raw = "Check out this crazy clip! https://www.tiktok.com/t/ZP8AbCdEf/ #fyp";
+        assert_eq!(
+            extract_first_url(raw).as_deref(),
+            Some("https://www.tiktok.com/t/ZP8AbCdEf/")
+        );
+
+        let raw2 = "Watch (https://youtu.be/dQw4w9WgXcQ?si=test).";
+        assert_eq!(
+            extract_first_url(raw2).as_deref(),
+            Some("https://youtu.be/dQw4w9WgXcQ?si=test")
+        );
+    }
+
+    #[test]
+    fn detects_all_four_platforms() {
+        let cases = [
+            ("https://www.tiktok.com/t/ZP812345/", Some(Platform::TikTok)),
+            ("https://vm.tiktok.com/ZM8abc/", Some(Platform::TikTok)),
+            ("https://www.instagram.com/reel/C123456/", Some(Platform::Instagram)),
+            ("https://instagr.am/p/C123456/", Some(Platform::Instagram)),
+            ("https://www.youtube.com/shorts/abc123DEF45", Some(Platform::YouTubeShorts)),
+            ("https://youtu.be/abc123DEF45", Some(Platform::YouTubeShorts)),
+            ("https://fb.watch/xyz123/", Some(Platform::FacebookReels)),
+            ("https://www.facebook.com/reel/987654321/", Some(Platform::FacebookReels)),
+            ("https://notinstagram.com/reel/123", None),
+            ("https://example.com/video", None),
+        ];
+
+        for (raw, expected) in cases {
+            let parsed = Url::parse(raw).unwrap();
+            assert_eq!(detect_platform(&parsed), expected, "failed for {raw}");
+        }
+    }
+
+    #[test]
+    fn unescapes_embedded_json_urls() {
+        let escaped = r"https:\/\/video.xx.fbcdn.net\/v\/t42.1790-2\/clip.mp4?_nc_cat=1\u0026ccb=1-7\u0026_nc_sid=5a057b";
+        assert_eq!(
+            unescape_json_url(escaped),
+            "https://video.xx.fbcdn.net/v/t42.1790-2/clip.mp4?_nc_cat=1&ccb=1-7&_nc_sid=5a057b"
+        );
+    }
+
+    #[test]
+    fn extracts_og_metadata_from_html() {
+        let html = r#"
+        <!doctype html>
+        <html>
+          <head>
+            <title>Fallback Page Title</title>
+            <meta property="og:title" content="Test Reel Title" />
+            <meta property="og:description" content="Cool reel description" />
+            <meta property="og:image" content="https://cdn.example.com/thumb.jpg" />
+            <meta property="og:video:secure_url" content="https://cdn.example.com/video.mp4" />
+          </head>
+        </html>
+        "#;
+        let meta = extract_og_meta(html);
+        assert_eq!(meta.title.as_deref(), Some("Test Reel Title"));
+        assert_eq!(meta.description.as_deref(), Some("Cool reel description"));
+        assert_eq!(meta.image.as_deref(), Some("https://cdn.example.com/thumb.jpg"));
+        assert_eq!(meta.video.as_deref(), Some("https://cdn.example.com/video.mp4"));
+        assert_eq!(meta.html_title.as_deref(), Some("Fallback Page Title"));
+    }
+}

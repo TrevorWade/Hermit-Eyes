@@ -1,0 +1,18 @@
+@import "tailwindcss";
+
+@theme {
+  --color-oled-canvas: #000000;
+  --color-surface-1: #0a0a0f;
+  --color-surface-2: #12121c;
+  --color-neon-blue: #38bdf8;
+  --color-neon-violet: #a855f7;
+  --color-neon-pink: #ec4899;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  background-color: #000000;
+  color: #f8fafc;
+}
