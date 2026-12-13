@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -33,6 +33,7 @@ pub enum ByteRangeSpec {
 #[derive(Clone)]
 pub struct StreamProxyState {
     sessions: Arc<RwLock<HashMap<String, StreamSession>>>,
+    thumbs_dir: Arc<RwLock<Option<PathBuf>>>,
     client: reqwest::Client,
 }
 
@@ -54,8 +55,36 @@ impl StreamProxyState {
 
         Self {
             sessions: Arc::new(RwLock::new(HashMap::new())),
+            thumbs_dir: Arc::new(RwLock::new(None)),
             client,
         }
+    }
+
+    pub fn set_thumbs_dir(&self, dir: PathBuf) {
+        if let Ok(mut guard) = self.thumbs_dir.write() {
+            *guard = Some(dir);
+        }
+    }
+
+    pub fn thumbs_dir(&self) -> Option<PathBuf> {
+        self.thumbs_dir
+            .read()
+            .ok()
+            .and_then(|guard| guard.clone())
+    }
+
+    pub fn remove_sessions_for_path(&self, path: &Path) {
+        if let Ok(mut guard) = self.sessions.write() {
+            guard.retain(|_, session| session.local_path.as_deref() != Some(path));
+        }
+    }
+
+    pub fn proxy_url_for_thumbnail(filename: &str) -> String {
+        format!(
+            "{}thumb/{}",
+            Self::proxy_base_url(),
+            filename.trim_start_matches('/')
+        )
     }
 
     pub fn register_remote(
@@ -266,10 +295,33 @@ pub fn handle_protocol_request(
         return;
     }
 
-    let token = request
-        .uri()
-        .path()
-        .trim_start_matches('/')
+    let trimmed_path = request.uri().path().trim_start_matches('/');
+    let is_head = request.method() == Method::HEAD;
+
+    if let Some(thumb_name) = trimmed_path.strip_prefix("thumb/") {
+        if !is_valid_thumb_filename(thumb_name) {
+            responder.respond(simple_response(
+                StatusCode::BAD_REQUEST,
+                b"invalid thumbnail filename".to_vec(),
+            ));
+            return;
+        }
+        let Some(thumbs_dir) = state.thumbs_dir() else {
+            responder.respond(simple_response(
+                StatusCode::NOT_FOUND,
+                b"thumbnail directory not initialized".to_vec(),
+            ));
+            return;
+        };
+        let thumb_path = thumbs_dir.join(thumb_name);
+        tauri::async_runtime::spawn(async move {
+            let response = serve_thumbnail_file(thumb_path, is_head).await;
+            responder.respond(response);
+        });
+        return;
+    }
+
+    let token = trimmed_path
         .split('/')
         .next()
         .unwrap_or_default()
@@ -296,7 +348,6 @@ pub fn handle_protocol_request(
         .get(header::RANGE)
         .and_then(|v| v.to_str().ok())
         .and_then(parse_range_header);
-    let is_head = request.method() == Method::HEAD;
 
     tauri::async_runtime::spawn(async move {
         let response = if let Some(local_path) = session.local_path {
@@ -319,7 +370,73 @@ pub fn handle_protocol_request(
     });
 }
 
-async fn serve_local_file(
+pub fn is_valid_thumb_filename(name: &str) -> bool {
+    if name.contains('/') || name.contains('\\') || name.contains("..") {
+        return false;
+    }
+    let Some((stem, ext)) = name.rsplit_once('.') else {
+        return false;
+    };
+    let valid_ext = matches!(ext, "jpg" | "jpeg" | "png" | "webp");
+    valid_ext
+        && stem.len() == 64
+        && stem
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+pub(crate) async fn serve_thumbnail_file(path: PathBuf, is_head: bool) -> Response<Vec<u8>> {
+    let content_type = match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("png") => "image/png",
+        Some("webp") => "image/webp",
+        _ => "image/jpeg",
+    };
+
+    let result = tokio::task::spawn_blocking(move || -> Response<Vec<u8>> {
+        let metadata = match std::fs::metadata(&path) {
+            Ok(m) if m.is_file() => m,
+            _ => {
+                return simple_response(StatusCode::NOT_FOUND, b"thumbnail not found".to_vec());
+            }
+        };
+        let len = metadata.len();
+        let body = if is_head {
+            Vec::new()
+        } else {
+            match std::fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(_) => {
+                    return simple_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        b"failed to read thumbnail".to_vec(),
+                    );
+                }
+            }
+        };
+
+        with_cors_headers(Response::builder().status(StatusCode::OK))
+            .header(header::CONTENT_TYPE, content_type)
+            .header(header::CONTENT_LENGTH, len.to_string())
+            .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable")
+            .body(body)
+            .unwrap_or_else(|_| Response::new(Vec::new()))
+    })
+    .await;
+
+    result.unwrap_or_else(|_| {
+        simple_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            b"thumbnail task failed".to_vec(),
+        )
+    })
+}
+
+pub(crate) async fn serve_local_file(
     path: PathBuf,
     content_type: String,
     range_spec: Option<ByteRangeSpec>,

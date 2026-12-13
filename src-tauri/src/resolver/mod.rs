@@ -66,6 +66,7 @@ pub trait PlatformExtractor: Send + Sync {
 pub struct LinkResolver {
     proxy: StreamProxyState,
     records: Arc<RwLock<HashMap<String, ResolvedMedia>>>,
+    streams: Arc<RwLock<HashMap<String, ExtractedStream>>>,
     extractors: HashMap<Platform, Box<dyn PlatformExtractor>>,
 }
 
@@ -80,8 +81,77 @@ impl LinkResolver {
         Self {
             proxy,
             records: Arc::new(RwLock::new(HashMap::new())),
+            streams: Arc::new(RwLock::new(HashMap::new())),
             extractors,
         }
+    }
+
+    pub fn proxy(&self) -> &StreamProxyState {
+        &self.proxy
+    }
+
+    pub fn get_cached_stream_by_canonical(&self, canonical_url: &str) -> Option<ExtractedStream> {
+        self.streams
+            .read()
+            .ok()
+            .and_then(|guard| guard.get(canonical_url).cloned())
+    }
+
+    pub fn get_recorded_media(&self, id: &str) -> Option<ResolvedMedia> {
+        self.records
+            .read()
+            .ok()
+            .and_then(|guard| guard.get(id).cloned())
+    }
+
+    pub async fn extract_direct_stream(
+        &self,
+        platform: Platform,
+        canonical_url: &str,
+    ) -> Result<Option<ExtractedStream>, ResolverError> {
+        let parsed = Url::parse(canonical_url)
+            .map_err(|e| ResolverError::InvalidInput(format!("{canonical_url}: {e}")))?;
+
+        let extractor = self
+            .extractors
+            .get(&platform)
+            .ok_or_else(|| ResolverError::UnsupportedPlatform(platform.display_name().to_string()))?;
+
+        let cookie_jar = Arc::new(Jar::default());
+        let redirect_trail = Arc::new(Mutex::new(Vec::new()));
+        let client = build_http_client(Some(cookie_jar.clone()), Some(redirect_trail.clone()))?;
+
+        let ctx = ResolveContext {
+            original_url: canonical_url,
+            parsed_url: &parsed,
+            client: &client,
+            cookie_jar: &cookie_jar,
+            redirect_trail: &redirect_trail,
+        };
+
+        let extracted = extractor.extract(&ctx).await?;
+        if let Some(ref stream) = extracted.direct_stream {
+            if let Ok(mut guard) = self.streams.write() {
+                guard.insert(extracted.canonical_url.clone(), stream.clone());
+                if extracted.canonical_url != canonical_url {
+                    guard.insert(canonical_url.to_string(), stream.clone());
+                }
+            }
+        }
+        Ok(extracted.direct_stream)
+    }
+
+    pub async fn resolve_canonical(
+        &self,
+        platform: Platform,
+        original_url: &str,
+        canonical_url: &str,
+        existing_id: Option<String>,
+    ) -> Result<ResolvedMedia, ResolverError> {
+        let parsed = Url::parse(canonical_url)
+            .map_err(|e| ResolverError::InvalidInput(format!("{canonical_url}: {e}")))?;
+        self.resolve_for_platform(platform, original_url, &parsed, existing_id)
+            .await
     }
 
     pub async fn resolve_raw_input(&self, raw_input: &str) -> Result<ResolvedMedia, ResolverError> {
@@ -165,6 +235,9 @@ impl LinkResolver {
         diagnostics.direct_stream_found = extracted.direct_stream.is_some();
 
         let (playback_mode, stream_proxy_url) = if let Some(stream) = extracted.direct_stream {
+            if let Ok(mut guard) = self.streams.write() {
+                guard.insert(extracted.canonical_url.clone(), stream.clone());
+            }
             let token =
                 self.proxy
                     .register_remote(stream.url, stream.headers, stream.content_type);
@@ -185,17 +258,21 @@ impl LinkResolver {
             title: extracted.title,
             author_name: extracted.author_name,
             author_handle: extracted.author_handle,
+            notes: String::new(),
             thumbnail_url: extracted.thumbnail_url,
             local_thumbnail_path: None,
+            local_thumbnail_url: None,
             duration_secs: extracted.duration_secs,
             playback_mode,
             stream_proxy_url,
             embed_url: extracted.embed_url,
             is_cached_offline: false,
             cached_file_size_bytes: None,
+            watch_count: 0,
             created_at: Utc::now().timestamp(),
             last_watched_at: None,
             last_position_secs: 0.0,
+            collection_ids: Vec::new(),
             diagnostics,
         };
 

@@ -1,13 +1,24 @@
+pub mod cache;
+pub mod db;
 #[cfg(desktop)]
 mod desktop;
 pub mod models;
 pub mod proxy;
 pub mod resolver;
 
-use serde::Serialize;
-use tauri::State;
+use std::path::Path;
 
-use crate::models::{ResolveDiagnostics, ResolvedMedia};
+use chrono::Utc;
+use serde::Serialize;
+use tauri::{AppHandle, Emitter, Manager, State};
+
+use crate::cache::{video_record_to_resolved_media, CacheManager};
+use crate::db::{Database, UpsertVideoInput};
+use crate::models::{
+    AppSettings, AppSettingsPatch, CacheStats, ClearCacheResult, Collection, CollectionSummary,
+    Platform, PlaybackMode, ResolveDiagnostics, ResolvedMedia, VideoListFilter, VideoRecord,
+    VideoSort, WatchHistoryEntry,
+};
 use crate::proxy::{handle_protocol_request, StreamProxyState, STREAM_SCHEME};
 use crate::resolver::LinkResolver;
 
@@ -17,15 +28,18 @@ pub struct Phase0Health {
     pub target_os: String,
     pub target_arch: String,
     pub rust_version_note: String,
+    pub fts5_enabled: bool,
 }
 
 #[tauri::command]
-fn phase0_health() -> Phase0Health {
+fn phase0_health(db: State<'_, Database>) -> Phase0Health {
+    let fts5_enabled = db.verify_fts5_available().unwrap_or(false);
     Phase0Health {
         app_name: "Hermit Eyes".to_string(),
         target_os: std::env::consts::OS.to_string(),
         target_arch: std::env::consts::ARCH.to_string(),
-        rust_version_note: "Tauri v2 + rustls + hermitstream + intake".to_string(),
+        rust_version_note: "Tauri v2 + rustls + hermitstream + intake + sqlite-fts5".to_string(),
+        fts5_enabled,
     }
 }
 
@@ -35,25 +49,235 @@ fn get_stream_proxy_url(token: String) -> String {
 }
 
 #[tauri::command]
+fn get_thumbnail_proxy_url(filename: String) -> String {
+    StreamProxyState::proxy_url_for_thumbnail(&filename)
+}
+
+fn referer_for_platform(platform: Platform) -> &'static str {
+    match platform {
+        Platform::TikTok => "https://www.tiktok.com/",
+        Platform::Instagram => "https://www.instagram.com/",
+        Platform::YouTubeShorts => "https://www.youtube.com/",
+        Platform::FacebookReels => "https://www.facebook.com/",
+    }
+}
+
+async fn resolve_and_persist(
+    raw_input: &str,
+    resolver: &LinkResolver,
+    db: &Database,
+    cache: &CacheManager,
+) -> Result<ResolvedMedia, String> {
+    let mut resolved = resolver
+        .resolve_raw_input(raw_input)
+        .await
+        .map_err(|err| err.to_string())?;
+
+    let local_thumb_path = if let Some(ref thumb_url) = resolved.thumbnail_url {
+        match cache
+            .cache_thumbnail(
+                &resolved.canonical_url,
+                thumb_url,
+                Some(referer_for_platform(resolved.platform)),
+            )
+            .await
+        {
+            Ok(path) => Some(path.to_string_lossy().to_string()),
+            Err(err) => {
+                eprintln!("[HermitCache] Thumbnail cache skipped: {err}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let saved = db
+        .upsert_resolved_video(&UpsertVideoInput {
+            id: resolved.id.clone(),
+            platform: resolved.platform,
+            original_url: resolved.original_url.clone(),
+            canonical_url: resolved.canonical_url.clone(),
+            platform_video_id: resolved.platform_video_id.clone(),
+            title: resolved.title.clone(),
+            author_name: resolved.author_name.clone(),
+            author_handle: resolved.author_handle.clone(),
+            thumbnail_url: resolved.thumbnail_url.clone(),
+            local_thumbnail_path: local_thumb_path,
+            duration_secs: resolved.duration_secs,
+            embed_url: resolved.embed_url.clone(),
+            created_at: resolved.created_at,
+        })
+        .map_err(|err| err.to_string())?;
+
+    Ok(merge_saved_record_into_resolved(&mut resolved, saved, resolver.proxy(), db))
+}
+
+async fn re_resolve_and_persist(
+    video_id: &str,
+    resolver: &LinkResolver,
+    db: &Database,
+    cache: &CacheManager,
+) -> Result<ResolvedMedia, String> {
+    let existing = db.get_video(video_id).map_err(|err| err.to_string())?;
+    if let Some(record) = existing {
+        let mut resolved = resolver
+            .resolve_canonical(
+                record.platform,
+                &record.original_url,
+                &record.canonical_url,
+                Some(record.id.clone()),
+            )
+            .await
+            .map_err(|err| err.to_string())?;
+
+        let local_thumb_path = if record.local_thumbnail_path.is_some() {
+            record.local_thumbnail_path.clone()
+        } else if let Some(ref thumb_url) = resolved.thumbnail_url {
+            cache
+                .cache_thumbnail(
+                    &resolved.canonical_url,
+                    thumb_url,
+                    Some(referer_for_platform(resolved.platform)),
+                )
+                .await
+                .ok()
+                .map(|p| p.to_string_lossy().to_string())
+        } else {
+            None
+        };
+
+        let saved = db
+            .upsert_resolved_video(&UpsertVideoInput {
+                id: record.id.clone(),
+                platform: resolved.platform,
+                original_url: record.original_url,
+                canonical_url: resolved.canonical_url.clone(),
+                platform_video_id: resolved.platform_video_id.clone(),
+                title: resolved.title.clone(),
+                author_name: resolved.author_name.clone(),
+                author_handle: resolved.author_handle.clone(),
+                thumbnail_url: resolved.thumbnail_url.clone(),
+                local_thumbnail_path: local_thumb_path,
+                duration_secs: resolved.duration_secs,
+                embed_url: resolved.embed_url.clone(),
+                created_at: record.created_at,
+            })
+            .map_err(|err| err.to_string())?;
+
+        return Ok(merge_saved_record_into_resolved(
+            &mut resolved,
+            saved,
+            resolver.proxy(),
+            db,
+        ));
+    }
+
+    resolver
+        .re_resolve_by_id(video_id)
+        .await
+        .map_err(|err| err.to_string())
+}
+
+fn merge_saved_record_into_resolved(
+    resolved: &mut ResolvedMedia,
+    saved: VideoRecord,
+    proxy: &StreamProxyState,
+    db: &Database,
+) -> ResolvedMedia {
+    let local_ready = saved
+        .local_video_path
+        .as_deref()
+        .map(Path::new)
+        .is_some_and(|p| std::fs::metadata(p).map(|m| m.is_file() && m.len() > 0).unwrap_or(false));
+
+    if local_ready {
+        let _ = db.touch_video_accessed(&saved.id, Utc::now().timestamp());
+        return video_record_to_resolved_media(saved, proxy, Some(resolved.diagnostics.clone()));
+    }
+
+    resolved.id = saved.id;
+    resolved.notes = saved.notes;
+    resolved.local_thumbnail_path = saved.local_thumbnail_path;
+    resolved.local_thumbnail_url = saved.local_thumbnail_url;
+    resolved.is_cached_offline = false;
+    resolved.cached_file_size_bytes = None;
+    resolved.watch_count = saved.watch_count;
+    resolved.created_at = saved.created_at;
+    resolved.last_watched_at = saved.last_watched_at;
+    resolved.last_position_secs = saved.last_position_secs;
+    resolved.collection_ids = saved.collection_ids;
+    resolved.clone()
+}
+
+#[tauri::command]
 async fn resolve_url(
     raw_input: String,
     resolver: State<'_, LinkResolver>,
+    db: State<'_, Database>,
+    cache: State<'_, CacheManager>,
 ) -> Result<ResolvedMedia, String> {
-    resolver
-        .resolve_raw_input(&raw_input)
-        .await
-        .map_err(|err| err.to_string())
+    resolve_and_persist(&raw_input, &resolver, &db, &cache).await
+}
+
+#[tauri::command]
+async fn resolve_and_save_url(
+    raw_text: String,
+    resolver: State<'_, LinkResolver>,
+    db: State<'_, Database>,
+    cache: State<'_, CacheManager>,
+) -> Result<ResolvedMedia, String> {
+    resolve_and_persist(&raw_text, &resolver, &db, &cache).await
 }
 
 #[tauri::command]
 async fn re_resolve_media(
     id: String,
     resolver: State<'_, LinkResolver>,
+    db: State<'_, Database>,
+    cache: State<'_, CacheManager>,
 ) -> Result<ResolvedMedia, String> {
-    resolver
-        .re_resolve_by_id(&id)
-        .await
-        .map_err(|err| err.to_string())
+    re_resolve_and_persist(&id, &resolver, &db, &cache).await
+}
+
+#[tauri::command]
+async fn re_resolve_video(
+    video_id: String,
+    resolver: State<'_, LinkResolver>,
+    db: State<'_, Database>,
+    cache: State<'_, CacheManager>,
+) -> Result<ResolvedMedia, String> {
+    re_resolve_and_persist(&video_id, &resolver, &db, &cache).await
+}
+
+#[tauri::command]
+async fn get_playback_session(
+    video_id: String,
+    resolver: State<'_, LinkResolver>,
+    db: State<'_, Database>,
+    cache: State<'_, CacheManager>,
+    proxy: State<'_, StreamProxyState>,
+) -> Result<ResolvedMedia, String> {
+    let record = db
+        .get_video(&video_id)
+        .map_err(|err| err.to_string())?
+        .ok_or_else(|| format!("Video not found: {video_id}"))?;
+
+    let local_ready = record
+        .local_video_path
+        .as_deref()
+        .map(Path::new)
+        .is_some_and(|p| std::fs::metadata(p).map(|m| m.is_file() && m.len() > 0).unwrap_or(false));
+
+    if local_ready {
+        let _ = db.touch_video_accessed(&record.id, Utc::now().timestamp());
+        let media = video_record_to_resolved_media(record, &proxy, resolver.get_diagnostics(&video_id));
+        if media.playback_mode == PlaybackMode::LocalCache {
+            return Ok(media);
+        }
+    }
+
+    re_resolve_and_persist(&video_id, &resolver, &db, &cache).await
 }
 
 #[tauri::command]
@@ -64,11 +288,214 @@ fn get_resolver_diagnostics(
     resolver.get_diagnostics(&id)
 }
 
+#[tauri::command]
+fn list_videos(
+    filter: Option<VideoListFilter>,
+    sort: Option<VideoSort>,
+    limit: Option<u32>,
+    offset: Option<u32>,
+    db: State<'_, Database>,
+) -> Result<Vec<VideoRecord>, String> {
+    db.list_videos(filter, sort, limit.unwrap_or(100), offset.unwrap_or(0))
+        .map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+fn get_video(video_id: String, db: State<'_, Database>) -> Result<Option<VideoRecord>, String> {
+    db.get_video(&video_id).map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+fn search_videos_fts(
+    query: String,
+    platform_filter: Option<Platform>,
+    offline_only: Option<bool>,
+    limit: Option<u32>,
+    db: State<'_, Database>,
+) -> Result<Vec<VideoRecord>, String> {
+    db.search_videos_fts(
+        &query,
+        platform_filter,
+        offline_only.unwrap_or(false),
+        limit.unwrap_or(100),
+    )
+    .map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+fn update_video_progress(
+    video_id: String,
+    position_secs: f64,
+    completed: bool,
+    db: State<'_, Database>,
+) -> Result<VideoRecord, String> {
+    db.update_video_progress(&video_id, position_secs, completed)
+        .map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+fn update_video_notes(
+    video_id: String,
+    notes: String,
+    db: State<'_, Database>,
+) -> Result<VideoRecord, String> {
+    db.update_video_notes(&video_id, &notes)
+        .map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+fn delete_video(
+    video_id: String,
+    db: State<'_, Database>,
+    cache: State<'_, CacheManager>,
+) -> Result<bool, String> {
+    let deleted = db.delete_video(&video_id).map_err(|err| err.to_string())?;
+    if let Some(ref record) = deleted {
+        cache.delete_video_files(record);
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+#[tauri::command]
+fn list_collections(db: State<'_, Database>) -> Result<Vec<CollectionSummary>, String> {
+    db.list_collections().map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+fn create_collection(
+    name: String,
+    accent_color: Option<String>,
+    icon: Option<String>,
+    db: State<'_, Database>,
+) -> Result<Collection, String> {
+    db.create_collection(&name, accent_color.as_deref(), icon.as_deref())
+        .map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+fn rename_collection(
+    id: String,
+    name: String,
+    accent_color: Option<String>,
+    icon: Option<String>,
+    db: State<'_, Database>,
+) -> Result<Collection, String> {
+    db.rename_collection(&id, &name, accent_color.as_deref(), icon.as_deref())
+        .map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+fn delete_collection(id: String, db: State<'_, Database>) -> Result<bool, String> {
+    db.delete_collection(&id).map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+fn set_video_collections(
+    video_id: String,
+    collection_ids: Vec<String>,
+    db: State<'_, Database>,
+) -> Result<Vec<String>, String> {
+    db.set_video_collections(&video_id, &collection_ids)
+        .map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+fn get_video_collections(
+    video_id: String,
+    db: State<'_, Database>,
+) -> Result<Vec<Collection>, String> {
+    db.get_video_collections(&video_id)
+        .map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+fn list_watch_history(
+    limit: Option<u32>,
+    offset: Option<u32>,
+    db: State<'_, Database>,
+) -> Result<Vec<WatchHistoryEntry>, String> {
+    db.list_watch_history(limit.unwrap_or(100), offset.unwrap_or(0))
+        .map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+fn clear_watch_history(db: State<'_, Database>) -> Result<u64, String> {
+    db.clear_watch_history().map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+async fn download_video_offline(
+    app: AppHandle,
+    video_id: String,
+    resolver: State<'_, LinkResolver>,
+    db: State<'_, Database>,
+    cache: State<'_, CacheManager>,
+) -> Result<ResolvedMedia, String> {
+    let app_handle = app.clone();
+    cache
+        .download_video_offline(&db, &resolver, &video_id, move |event| {
+            let _ = app_handle.emit("cache://progress", event);
+        })
+        .await
+        .map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+fn remove_offline_video(
+    video_id: String,
+    db: State<'_, Database>,
+    cache: State<'_, CacheManager>,
+) -> Result<VideoRecord, String> {
+    cache
+        .remove_offline_video(&db, &video_id)
+        .map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+fn get_cache_stats(
+    db: State<'_, Database>,
+    cache: State<'_, CacheManager>,
+) -> Result<CacheStats, String> {
+    cache.get_cache_stats(&db).map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+fn clear_offline_cache(
+    db: State<'_, Database>,
+    cache: State<'_, CacheManager>,
+) -> Result<ClearCacheResult, String> {
+    cache.clear_offline_cache(&db).map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+fn get_settings(db: State<'_, Database>) -> Result<AppSettings, String> {
+    db.get_settings().map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+fn update_settings(
+    patch: AppSettingsPatch,
+    db: State<'_, Database>,
+    cache: State<'_, CacheManager>,
+) -> Result<AppSettings, String> {
+    let cap_changed = patch.offline_cache_cap_mb.is_some();
+    let updated = db.update_settings(patch).map_err(|err| err.to_string())?;
+    if cap_changed {
+        let _ = cache
+            .enforce_cache_cap(&db, None)
+            .map_err(|err| err.to_string())?;
+    }
+    Ok(updated)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let proxy_state = StreamProxyState::new();
     let resolver_state = LinkResolver::new(proxy_state.clone());
     let protocol_proxy = proxy_state.clone();
+    let setup_proxy = proxy_state.clone();
 
     let mut builder = tauri::Builder::default();
 
@@ -91,7 +518,32 @@ pub fn run() {
     }
 
     builder
-        .setup(|app| {
+        .setup(move |app| {
+            let app_data_dir = app.path().app_data_dir()?;
+            let thumbs_dir = app_data_dir.join("thumbs");
+            let videos_dir = app_data_dir.join("videos");
+
+            setup_proxy.set_thumbs_dir(thumbs_dir.clone());
+
+            let db_path = app_data_dir.join("hermit_eyes.db");
+            let db = Database::open(&db_path)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+            let fts5_ok = db
+                .verify_fts5_available()
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+            if !fts5_ok {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "SQLite FTS5 extension is not enabled",
+                )));
+            }
+
+            let cache_manager = CacheManager::new(thumbs_dir, videos_dir, setup_proxy.clone())
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+
+            app.manage(db);
+            app.manage(cache_manager);
+
             #[cfg(desktop)]
             desktop::setup_desktop(app);
             Ok(())
@@ -104,9 +556,33 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             phase0_health,
             get_stream_proxy_url,
+            get_thumbnail_proxy_url,
             resolve_url,
+            resolve_and_save_url,
             re_resolve_media,
-            get_resolver_diagnostics
+            re_resolve_video,
+            get_playback_session,
+            get_resolver_diagnostics,
+            list_videos,
+            get_video,
+            search_videos_fts,
+            update_video_progress,
+            update_video_notes,
+            delete_video,
+            list_collections,
+            create_collection,
+            rename_collection,
+            delete_collection,
+            set_video_collections,
+            get_video_collections,
+            list_watch_history,
+            clear_watch_history,
+            download_video_offline,
+            remove_offline_video,
+            get_cache_stats,
+            clear_offline_cache,
+            get_settings,
+            update_settings
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -1,0 +1,1027 @@
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use chrono::Utc;
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+use reqwest::redirect::Policy;
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+use tokio::io::AsyncWriteExt;
+
+use crate::db::{Database, DbError};
+use crate::models::{
+    CacheProgressEvent, CacheStats, ClearCacheResult, EvictionReport, PlaybackMode,
+    ResolveDiagnostics, ResolvedMedia, ResolverError, VideoRecord,
+};
+use crate::proxy::{is_expired_upstream_status, is_valid_thumb_filename, StreamProxyState};
+use crate::resolver::url_utils::DESKTOP_CHROME_UA;
+use crate::resolver::{ExtractedStream, LinkResolver};
+
+const PROGRESS_BYTE_STEP: u64 = 64 * 1024;
+const PROGRESS_PERCENT_STEP: f64 = 5.0;
+
+#[derive(Debug, Error)]
+pub enum CacheError {
+    #[error("Database error: {0}")]
+    Db(#[from] DbError),
+
+    #[error("Resolver error: {0}")]
+    Resolver(#[from] ResolverError),
+
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("Network error: {0}")]
+    Network(#[from] reqwest::Error),
+
+    #[error("Video not found: {0}")]
+    NotFound(String),
+
+    #[error("No direct downloadable stream is available for this video")]
+    NoDirectStreamAvailable,
+
+    #[error("Download already in progress for video {0}")]
+    AlreadyDownloading(String),
+
+    #[error("Upstream stream expired or rejected request (HTTP {0})")]
+    UpstreamExpired(u16),
+
+    #[error("Upstream returned unexpected HTTP status {0}")]
+    HttpStatus(u16),
+}
+
+struct InFlightGuard {
+    set: Arc<Mutex<HashSet<String>>>,
+    key: String,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.set.lock() {
+            guard.remove(&self.key);
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct CacheManager {
+    thumbs_dir: PathBuf,
+    videos_dir: PathBuf,
+    proxy: StreamProxyState,
+    client: reqwest::Client,
+    in_flight: Arc<Mutex<HashSet<String>>>,
+}
+
+impl CacheManager {
+    pub fn new(
+        thumbs_dir: PathBuf,
+        videos_dir: PathBuf,
+        proxy: StreamProxyState,
+    ) -> Result<Self, CacheError> {
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(120))
+            .redirect(Policy::limited(10))
+            .user_agent(DESKTOP_CHROME_UA)
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+
+        Self::with_client(thumbs_dir, videos_dir, proxy, client)
+    }
+
+    pub fn with_client(
+        thumbs_dir: PathBuf,
+        videos_dir: PathBuf,
+        proxy: StreamProxyState,
+        client: reqwest::Client,
+    ) -> Result<Self, CacheError> {
+        std::fs::create_dir_all(&thumbs_dir)?;
+        std::fs::create_dir_all(&videos_dir)?;
+        sweep_part_files(&thumbs_dir);
+        sweep_part_files(&videos_dir);
+
+        Ok(Self {
+            thumbs_dir,
+            videos_dir,
+            proxy,
+            client,
+            in_flight: Arc::new(Mutex::new(HashSet::new())),
+        })
+    }
+
+    pub fn thumbs_dir(&self) -> &Path {
+        &self.thumbs_dir
+    }
+
+    pub fn videos_dir(&self) -> &Path {
+        &self.videos_dir
+    }
+
+    pub fn thumbnail_path_for_canonical(&self, canonical_url: &str) -> PathBuf {
+        let hash = sha256_hex(canonical_url);
+        self.thumbs_dir.join(format!("{hash}.jpg"))
+    }
+
+    pub fn video_path_for_canonical(&self, canonical_url: &str) -> PathBuf {
+        let hash = sha256_hex(canonical_url);
+        self.videos_dir.join(format!("{hash}.mp4"))
+    }
+
+    pub fn thumbnail_proxy_url_for_path(path: &str) -> Option<String> {
+        let file_name = Path::new(path).file_name()?.to_str()?;
+        if is_valid_thumb_filename(file_name) {
+            Some(StreamProxyState::proxy_url_for_thumbnail(file_name))
+        } else {
+            None
+        }
+    }
+
+    pub async fn cache_thumbnail(
+        &self,
+        canonical_url: &str,
+        thumbnail_url: &str,
+        referer: Option<&str>,
+    ) -> Result<PathBuf, CacheError> {
+        let dest = self.thumbnail_path_for_canonical(canonical_url);
+        if is_nonempty_file(&dest) {
+            return Ok(dest);
+        }
+
+        let mut req = self.client.get(thumbnail_url);
+        if let Some(ref_url) = referer.filter(|s| !s.trim().is_empty()) {
+            req = req.header(reqwest::header::REFERER, ref_url);
+        }
+
+        let resp = req.send().await?;
+        let status = resp.status().as_u16();
+        if !resp.status().is_success() {
+            return Err(CacheError::HttpStatus(status));
+        }
+
+        let bytes = resp.bytes().await?;
+        if bytes.is_empty() {
+            return Err(CacheError::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "thumbnail response body was empty",
+            )));
+        }
+
+        let part = part_path_for(&dest);
+        if let Err(err) = async {
+            let mut file = tokio::fs::File::create(&part).await?;
+            file.write_all(&bytes).await?;
+            file.flush().await?;
+            drop(file);
+            atomic_replace(&part, &dest).await?;
+            Ok::<(), std::io::Error>(())
+        }
+        .await
+        {
+            let _ = tokio::fs::remove_file(&part).await;
+            return Err(CacheError::Io(err));
+        }
+
+        Ok(dest)
+    }
+
+    pub async fn download_video_from_stream<F>(
+        &self,
+        db: &Database,
+        video_id: &str,
+        stream: &ExtractedStream,
+        on_progress: F,
+    ) -> Result<VideoRecord, CacheError>
+    where
+        F: Fn(CacheProgressEvent) + Send + Sync,
+    {
+        self.download_video_from_stream_inner(db, video_id, stream, &on_progress, true)
+            .await
+    }
+
+    async fn download_video_from_stream_inner<F>(
+        &self,
+        db: &Database,
+        video_id: &str,
+        stream: &ExtractedStream,
+        on_progress: &F,
+        emit_failure_event: bool,
+    ) -> Result<VideoRecord, CacheError>
+    where
+        F: Fn(CacheProgressEvent) + Send + Sync,
+    {
+        let video = db
+            .get_video(video_id)?
+            .ok_or_else(|| CacheError::NotFound(video_id.to_string()))?;
+
+        let _guard = self.acquire_in_flight(video_id)?;
+
+        on_progress(CacheProgressEvent {
+            video_id: video_id.to_string(),
+            bytes_downloaded: 0,
+            total_bytes: None,
+            percent: Some(0.0),
+            status: "starting".to_string(),
+            error: None,
+        });
+
+        let result = self
+            .stream_to_disk_and_record(db, &video, stream, on_progress)
+            .await;
+
+        if let Err(ref err) = result {
+            let should_emit = emit_failure_event || !matches!(err, CacheError::UpstreamExpired(_));
+            if should_emit {
+                on_progress(CacheProgressEvent {
+                    video_id: video_id.to_string(),
+                    bytes_downloaded: 0,
+                    total_bytes: None,
+                    percent: None,
+                    status: "failed".to_string(),
+                    error: Some(err.to_string()),
+                });
+            }
+        }
+
+        result
+    }
+
+    async fn stream_to_disk_and_record<F>(
+        &self,
+        db: &Database,
+        video: &VideoRecord,
+        stream: &ExtractedStream,
+        on_progress: &F,
+    ) -> Result<VideoRecord, CacheError>
+    where
+        F: Fn(CacheProgressEvent) + Send + Sync,
+    {
+        let mut headers = HeaderMap::new();
+        for (k, v) in &stream.headers {
+            if k.eq_ignore_ascii_case("range") {
+                continue;
+            }
+            if let (Ok(name), Ok(val)) = (
+                HeaderName::from_bytes(k.as_bytes()),
+                HeaderValue::from_str(v),
+            ) {
+                headers.insert(name, val);
+            }
+        }
+
+        let mut response = self.client.get(&stream.url).headers(headers).send().await?;
+        let status = response.status().as_u16();
+        if is_expired_upstream_status(status) {
+            return Err(CacheError::UpstreamExpired(status));
+        }
+        if !response.status().is_success() {
+            return Err(CacheError::HttpStatus(status));
+        }
+
+        let total_bytes = response.content_length();
+        let dest = self.video_path_for_canonical(&video.canonical_url);
+        let part = part_path_for(&dest);
+
+        let mut file = tokio::fs::File::create(&part).await?;
+        let mut bytes_downloaded: u64 = 0;
+        let mut last_reported_bytes: u64 = 0;
+        let mut last_reported_percent: f64 = 0.0;
+
+        let write_result: Result<(), CacheError> = async {
+            while let Some(chunk) = response.chunk().await? {
+                if chunk.is_empty() {
+                    continue;
+                }
+                file.write_all(&chunk).await?;
+                bytes_downloaded += chunk.len() as u64;
+
+                let percent = total_bytes.and_then(|tot| {
+                    if tot > 0 {
+                        Some(((bytes_downloaded as f64 / tot as f64) * 100.0).min(100.0))
+                    } else {
+                        None
+                    }
+                });
+
+                let percent_delta = percent
+                    .map(|p| (p - last_reported_percent).abs() >= PROGRESS_PERCENT_STEP)
+                    .unwrap_or(false);
+                let byte_delta =
+                    bytes_downloaded.saturating_sub(last_reported_bytes) >= PROGRESS_BYTE_STEP;
+
+                if last_reported_bytes == 0 || byte_delta || percent_delta {
+                    last_reported_bytes = bytes_downloaded;
+                    if let Some(p) = percent {
+                        last_reported_percent = p;
+                    }
+                    on_progress(CacheProgressEvent {
+                        video_id: video.id.clone(),
+                        bytes_downloaded,
+                        total_bytes,
+                        percent,
+                        status: "downloading".to_string(),
+                        error: None,
+                    });
+                }
+            }
+
+            file.flush().await?;
+            file.sync_all().await?;
+            Ok(())
+        }
+        .await;
+
+        drop(file);
+
+        if let Err(err) = write_result {
+            let _ = tokio::fs::remove_file(&part).await;
+            return Err(err);
+        }
+
+        if bytes_downloaded == 0 {
+            let _ = tokio::fs::remove_file(&part).await;
+            return Err(CacheError::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "downloaded video file is empty",
+            )));
+        }
+
+        if let Err(err) = atomic_replace(&part, &dest).await {
+            let _ = tokio::fs::remove_file(&part).await;
+            return Err(CacheError::Io(err));
+        }
+
+        let dest_str = dest.to_string_lossy().to_string();
+        let now = Utc::now().timestamp();
+        let updated = db.set_video_offline_cache(&video.id, &dest_str, bytes_downloaded, now)?;
+        let _ = self.enforce_cache_cap(db, Some(&video.id))?;
+
+        on_progress(CacheProgressEvent {
+            video_id: video.id.clone(),
+            bytes_downloaded,
+            total_bytes: Some(total_bytes.unwrap_or(bytes_downloaded)),
+            percent: Some(100.0),
+            status: "completed".to_string(),
+            error: None,
+        });
+
+        Ok(updated)
+    }
+
+    pub async fn download_video_offline<F>(
+        &self,
+        db: &Database,
+        resolver: &LinkResolver,
+        video_id: &str,
+        on_progress: F,
+    ) -> Result<ResolvedMedia, CacheError>
+    where
+        F: Fn(CacheProgressEvent) + Send + Sync,
+    {
+        let video = db
+            .get_video(video_id)?
+            .ok_or_else(|| CacheError::NotFound(video_id.to_string()))?;
+
+        if let Some(ref existing_path) = video.local_video_path {
+            if is_nonempty_file(Path::new(existing_path)) {
+                let now = Utc::now().timestamp();
+                let _ = db.touch_video_accessed(video_id, now);
+                let size = std::fs::metadata(existing_path).ok().map(|m| m.len());
+                on_progress(CacheProgressEvent {
+                    video_id: video.id.clone(),
+                    bytes_downloaded: size.unwrap_or(0),
+                    total_bytes: size,
+                    percent: Some(100.0),
+                    status: "completed".to_string(),
+                    error: None,
+                });
+                let refreshed = db
+                    .get_video(video_id)?
+                    .unwrap_or(video);
+                return Ok(video_record_to_resolved_media(
+                    refreshed,
+                    &self.proxy,
+                    resolver.get_diagnostics(video_id),
+                ));
+            }
+        }
+
+        let cached_stream = resolver.get_cached_stream_by_canonical(&video.canonical_url);
+        let stream = match cached_stream {
+            Some(s) => s,
+            None => match resolver
+                .extract_direct_stream(video.platform, &video.canonical_url)
+                .await
+            {
+                Ok(Some(s)) => s,
+                Ok(None) => {
+                    on_progress(CacheProgressEvent {
+                        video_id: video.id.clone(),
+                        bytes_downloaded: 0,
+                        total_bytes: None,
+                        percent: None,
+                        status: "failed".to_string(),
+                        error: Some(CacheError::NoDirectStreamAvailable.to_string()),
+                    });
+                    return Err(CacheError::NoDirectStreamAvailable);
+                }
+                Err(err) => {
+                    let cache_err = CacheError::Resolver(err);
+                    on_progress(CacheProgressEvent {
+                        video_id: video.id.clone(),
+                        bytes_downloaded: 0,
+                        total_bytes: None,
+                        percent: None,
+                        status: "failed".to_string(),
+                        error: Some(cache_err.to_string()),
+                    });
+                    return Err(cache_err);
+                }
+            },
+        };
+
+        let updated_record = match self
+            .download_video_from_stream_inner(db, video_id, &stream, &on_progress, false)
+            .await
+        {
+            Ok(rec) => rec,
+            Err(CacheError::UpstreamExpired(_)) => {
+                // Direct CDN URL expired; re-extract once and retry the download cleanly.
+                let fresh_stream = match resolver
+                    .extract_direct_stream(video.platform, &video.canonical_url)
+                    .await
+                {
+                    Ok(Some(s)) => s,
+                    Ok(None) => {
+                        on_progress(CacheProgressEvent {
+                            video_id: video.id.clone(),
+                            bytes_downloaded: 0,
+                            total_bytes: None,
+                            percent: None,
+                            status: "failed".to_string(),
+                            error: Some(CacheError::NoDirectStreamAvailable.to_string()),
+                        });
+                        return Err(CacheError::NoDirectStreamAvailable);
+                    }
+                    Err(err) => {
+                        let cache_err = CacheError::Resolver(err);
+                        on_progress(CacheProgressEvent {
+                            video_id: video.id.clone(),
+                            bytes_downloaded: 0,
+                            total_bytes: None,
+                            percent: None,
+                            status: "failed".to_string(),
+                            error: Some(cache_err.to_string()),
+                        });
+                        return Err(cache_err);
+                    }
+                };
+                self.download_video_from_stream_inner(db, video_id, &fresh_stream, &on_progress, true)
+                    .await?
+            }
+            Err(err) => return Err(err),
+        };
+
+        Ok(video_record_to_resolved_media(
+            updated_record,
+            &self.proxy,
+            resolver.get_diagnostics(video_id),
+        ))
+    }
+
+    pub fn enforce_cache_cap(
+        &self,
+        db: &Database,
+        protected_video_id: Option<&str>,
+    ) -> Result<EvictionReport, CacheError> {
+        let settings = db.get_settings()?;
+        let cap_bytes = settings.offline_cache_cap_mb.saturating_mul(1024 * 1024);
+        self.enforce_cache_cap_bytes(db, cap_bytes, protected_video_id)
+    }
+
+    pub fn enforce_cache_cap_bytes(
+        &self,
+        db: &Database,
+        cap_bytes: u64,
+        protected_video_id: Option<&str>,
+    ) -> Result<EvictionReport, CacheError> {
+        let entries = db.list_cached_videos_lru()?;
+        let mut sizes: Vec<(String, PathBuf, u64)> = Vec::with_capacity(entries.len());
+        let mut total_bytes: u64 = 0;
+
+        for entry in entries {
+            let path = PathBuf::from(&entry.local_video_path);
+            let actual_size = std::fs::metadata(&path)
+                .map(|m| m.len())
+                .unwrap_or(entry.local_video_bytes);
+            if !path.exists() {
+                let _ = db.clear_video_offline_cache(&entry.id);
+                continue;
+            }
+            total_bytes = total_bytes.saturating_add(actual_size);
+            sizes.push((entry.id, path, actual_size));
+        }
+
+        let mut evicted_video_ids = Vec::new();
+        let mut freed_bytes: u64 = 0;
+
+        for (id, path, size) in sizes {
+            if total_bytes <= cap_bytes {
+                break;
+            }
+            if protected_video_id == Some(id.as_str()) {
+                continue;
+            }
+
+            self.proxy.remove_sessions_for_path(&path);
+            if path.exists() {
+                let _ = std::fs::remove_file(&path);
+            }
+            let _ = db.clear_video_offline_cache(&id)?;
+            total_bytes = total_bytes.saturating_sub(size);
+            freed_bytes = freed_bytes.saturating_add(size);
+            evicted_video_ids.push(id);
+        }
+
+        Ok(EvictionReport {
+            evicted_video_ids,
+            freed_bytes,
+            remaining_bytes: total_bytes,
+        })
+    }
+
+    pub fn remove_offline_video(
+        &self,
+        db: &Database,
+        video_id: &str,
+    ) -> Result<VideoRecord, CacheError> {
+        let existing = db
+            .get_video(video_id)?
+            .ok_or_else(|| CacheError::NotFound(video_id.to_string()))?;
+
+        if let Some(ref path_str) = existing.local_video_path {
+            let path = PathBuf::from(path_str);
+            self.proxy.remove_sessions_for_path(&path);
+            if path.exists() {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+
+        db.clear_video_offline_cache(video_id)?
+            .ok_or_else(|| CacheError::NotFound(video_id.to_string()))
+    }
+
+    pub fn clear_offline_cache(&self, db: &Database) -> Result<ClearCacheResult, CacheError> {
+        let entries = db.list_cached_videos_lru()?;
+        let mut removed_video_count: u64 = 0;
+        let mut freed_bytes: u64 = 0;
+
+        for entry in entries {
+            let path = PathBuf::from(&entry.local_video_path);
+            let file_size = std::fs::metadata(&path)
+                .map(|m| m.len())
+                .unwrap_or(entry.local_video_bytes);
+            self.proxy.remove_sessions_for_path(&path);
+            if path.exists() {
+                let _ = std::fs::remove_file(&path);
+            }
+            let _ = db.clear_video_offline_cache(&entry.id)?;
+            removed_video_count += 1;
+            freed_bytes = freed_bytes.saturating_add(file_size);
+        }
+
+        // Sweep any orphan files in videos_dir that are no longer tracked in DB.
+        if let Ok(read_dir) = std::fs::read_dir(&self.videos_dir) {
+            for item in read_dir.flatten() {
+                let path = item.path();
+                if path.is_file() {
+                    let size = item.metadata().map(|m| m.len()).unwrap_or(0);
+                    self.proxy.remove_sessions_for_path(&path);
+                    if std::fs::remove_file(&path).is_ok() {
+                        freed_bytes = freed_bytes.saturating_add(size);
+                    }
+                }
+            }
+        }
+
+        Ok(ClearCacheResult {
+            removed_video_count,
+            freed_bytes,
+        })
+    }
+
+    pub fn get_cache_stats(&self, db: &Database) -> Result<CacheStats, CacheError> {
+        let settings = db.get_settings()?;
+        let cap_bytes = settings.offline_cache_cap_mb.saturating_mul(1024 * 1024);
+        let (cached_video_count, cached_video_bytes) = scan_dir_files(&self.videos_dir);
+        let (cached_thumbnail_count, cached_thumbnail_bytes) = scan_dir_files(&self.thumbs_dir);
+
+        Ok(CacheStats {
+            cached_video_count,
+            cached_video_bytes,
+            cached_thumbnail_count,
+            cached_thumbnail_bytes,
+            cache_cap_mb: settings.offline_cache_cap_mb,
+            cache_cap_bytes: cap_bytes,
+            videos_dir: self.videos_dir.to_string_lossy().to_string(),
+            thumbs_dir: self.thumbs_dir.to_string_lossy().to_string(),
+        })
+    }
+
+    pub fn delete_video_files(&self, record: &VideoRecord) {
+        if let Some(ref video_path) = record.local_video_path {
+            let path = PathBuf::from(video_path);
+            self.proxy.remove_sessions_for_path(&path);
+            let _ = std::fs::remove_file(path);
+        }
+        if let Some(ref thumb_path) = record.local_thumbnail_path {
+            let _ = std::fs::remove_file(Path::new(thumb_path));
+        }
+    }
+
+    fn acquire_in_flight(&self, video_id: &str) -> Result<InFlightGuard, CacheError> {
+        let mut guard = self
+            .in_flight
+            .lock()
+            .map_err(|_| DbError::LockPoisoned)?;
+        if !guard.insert(video_id.to_string()) {
+            return Err(CacheError::AlreadyDownloading(video_id.to_string()));
+        }
+        Ok(InFlightGuard {
+            set: self.in_flight.clone(),
+            key: video_id.to_string(),
+        })
+    }
+}
+
+pub fn video_record_to_resolved_media(
+    record: VideoRecord,
+    proxy: &StreamProxyState,
+    diagnostics: Option<ResolveDiagnostics>,
+) -> ResolvedMedia {
+    let local_file_ready = record
+        .local_video_path
+        .as_deref()
+        .map(Path::new)
+        .is_some_and(is_nonempty_file);
+
+    let (playback_mode, stream_proxy_url, is_cached_offline, cached_file_size_bytes) =
+        if local_file_ready {
+            let path = PathBuf::from(record.local_video_path.as_deref().unwrap_or_default());
+            let token = proxy.register_local(path, Some("video/mp4".to_string()));
+            (
+                PlaybackMode::LocalCache,
+                Some(StreamProxyState::proxy_url_for_token(&token)),
+                true,
+                record.cached_file_size_bytes,
+            )
+        } else {
+            (PlaybackMode::EmbedFallback, None, false, None)
+        };
+
+    let mut diag = diagnostics.unwrap_or_default();
+    if local_file_ready && !diag.extractor_notes.iter().any(|n| n.contains("LocalCache")) {
+        diag.extractor_notes
+            .push("Serving offline file via LocalCache Range proxy".to_string());
+    }
+
+    ResolvedMedia {
+        id: record.id,
+        platform: record.platform,
+        original_url: record.original_url,
+        canonical_url: record.canonical_url,
+        platform_video_id: record.platform_video_id,
+        title: record.title,
+        author_name: record.author_name,
+        author_handle: record.author_handle,
+        notes: record.notes,
+        thumbnail_url: record.thumbnail_url,
+        local_thumbnail_path: record.local_thumbnail_path,
+        local_thumbnail_url: record.local_thumbnail_url,
+        duration_secs: record.duration_secs,
+        playback_mode,
+        stream_proxy_url,
+        embed_url: record.embed_url,
+        is_cached_offline,
+        cached_file_size_bytes,
+        watch_count: record.watch_count,
+        created_at: record.created_at,
+        last_watched_at: record.last_watched_at,
+        last_position_secs: record.last_position_secs,
+        collection_ids: record.collection_ids,
+        diagnostics: diag,
+    }
+}
+
+pub fn sha256_hex(input: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(input.as_bytes());
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+fn part_path_for(dest: &Path) -> PathBuf {
+    let mut os = dest.as_os_str().to_os_string();
+    os.push(".part");
+    PathBuf::from(os)
+}
+
+async fn atomic_replace(part: &Path, dest: &Path) -> Result<(), std::io::Error> {
+    if tokio::fs::try_exists(dest).await.unwrap_or(false) {
+        let _ = tokio::fs::remove_file(dest).await;
+    }
+    tokio::fs::rename(part, dest).await
+}
+
+fn is_nonempty_file(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .map(|m| m.is_file() && m.len() > 0)
+        .unwrap_or(false)
+}
+
+fn sweep_part_files(dir: &Path) {
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file()
+                && path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|ext| ext == "part")
+            {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+}
+
+fn scan_dir_files(dir: &Path) -> (u64, u64) {
+    let mut count: u64 = 0;
+    let mut total_bytes: u64 = 0;
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file() {
+                if path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|ext| ext == "part")
+                {
+                    continue;
+                }
+                count += 1;
+                if let Ok(meta) = entry.metadata() {
+                    total_bytes = total_bytes.saturating_add(meta.len());
+                }
+            }
+        }
+    }
+    (count, total_bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex as StdMutex;
+
+    use tauri::http::{header, StatusCode};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::db::UpsertVideoInput;
+    use crate::models::Platform;
+    use crate::proxy::{serve_local_file, serve_thumbnail_file, ByteRangeSpec};
+
+    fn make_test_env() -> (PathBuf, Database, StreamProxyState, CacheManager) {
+        let root = std::env::temp_dir().join(format!("hermit_cache_test_{}", Uuid::new_v4()));
+        let thumbs = root.join("thumbs");
+        let videos = root.join("videos");
+        let db = Database::open(&root.join("hermit_eyes.db")).unwrap();
+        let proxy = StreamProxyState::new();
+        proxy.set_thumbs_dir(thumbs.clone());
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap();
+        let cache = CacheManager::with_client(thumbs, videos, proxy.clone(), client).unwrap();
+        (root, db, proxy, cache)
+    }
+
+    async fn spawn_http_payload_server(
+        body: Vec<u8>,
+        content_type: &'static str,
+        chunk_size: usize,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("http://{addr}/media");
+
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let data = body.clone();
+                tokio::spawn(async move {
+                    let mut req_buf = [0u8; 2048];
+                    let _ = socket.read(&mut req_buf).await;
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        data.len()
+                    );
+                    let _ = socket.write_all(header.as_bytes()).await;
+                    for chunk in data.chunks(chunk_size.max(1)) {
+                        if socket.write_all(chunk).await.is_err() {
+                            return;
+                        }
+                        let _ = socket.flush().await;
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                });
+            }
+        });
+
+        (url, handle)
+    }
+
+    fn insert_sample_video(db: &Database, id: &str, canonical: &str) -> VideoRecord {
+        db.upsert_resolved_video(&UpsertVideoInput {
+            id: id.to_string(),
+            platform: Platform::TikTok,
+            original_url: canonical.to_string(),
+            canonical_url: canonical.to_string(),
+            platform_video_id: id.to_string(),
+            title: format!("Video {id}"),
+            author_name: Some("Tester".to_string()),
+            author_handle: Some("@tester".to_string()),
+            thumbnail_url: None,
+            local_thumbnail_path: None,
+            duration_secs: Some(15.0),
+            embed_url: format!("https://embed.example.com/{id}"),
+            created_at: 1_700_000_000,
+        })
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn thumbnail_cache_atomic_download_and_proxy_serve() {
+        let (root, _db, _proxy, cache) = make_test_env();
+        let thumb_bytes: Vec<u8> = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x11, 0x22, 0x33, 0x44, 0xFF, 0xD9];
+        let (thumb_url, server) =
+            spawn_http_payload_server(thumb_bytes.clone(), "image/jpeg", 4).await;
+
+        let canonical = "https://www.instagram.com/reel/ThumbTest01/";
+        let saved_path = cache
+            .cache_thumbnail(canonical, &thumb_url, Some("https://www.instagram.com/"))
+            .await
+            .unwrap();
+        server.abort();
+
+        assert!(saved_path.exists());
+        assert!(!part_path_for(&saved_path).exists());
+        assert_eq!(std::fs::read(&saved_path).unwrap(), thumb_bytes);
+
+        let filename = saved_path.file_name().unwrap().to_str().unwrap();
+        assert!(is_valid_thumb_filename(filename));
+        assert!(!is_valid_thumb_filename("../evil.jpg"));
+        assert!(!is_valid_thumb_filename("not_a_sha.jpg"));
+
+        let resp = serve_thumbnail_file(saved_path.clone(), false).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("image/jpeg")
+        );
+        assert_eq!(resp.body().as_slice(), thumb_bytes.as_slice());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn offline_download_progress_atomic_write_and_range_playback() {
+        let (root, db, _proxy, cache) = make_test_env();
+        let video = insert_sample_video(&db, "v_dl", "https://www.tiktok.com/@user/video/9001");
+
+        // 220 KB synthetic MP4 payload streamed in 64 KB chunks so progress events fire cleanly.
+        let payload: Vec<u8> = (0..220 * 1024).map(|i| (i % 251) as u8).collect();
+        let (media_url, server) =
+            spawn_http_payload_server(payload.clone(), "video/mp4", 64 * 1024).await;
+
+        let stream = ExtractedStream {
+            url: media_url,
+            headers: vec![("Referer".to_string(), "https://www.tiktok.com/".to_string())],
+            content_type: Some("video/mp4".to_string()),
+        };
+
+        let events = Arc::new(StdMutex::new(Vec::<CacheProgressEvent>::new()));
+        let events_cb = events.clone();
+        let updated = cache
+            .download_video_from_stream(&db, &video.id, &stream, move |evt| {
+                events_cb.lock().unwrap().push(evt);
+            })
+            .await
+            .unwrap();
+
+        // Shut down local HTTP server to prove playback works completely offline.
+        server.abort();
+
+        let captured = events.lock().unwrap().clone();
+        assert_eq!(captured.first().unwrap().status, "starting");
+        assert!(captured.iter().any(|e| e.status == "downloading"));
+        assert_eq!(captured.last().unwrap().status, "completed");
+        assert_eq!(
+            captured.last().unwrap().bytes_downloaded,
+            payload.len() as u64
+        );
+
+        let local_path = PathBuf::from(updated.local_video_path.as_ref().unwrap());
+        assert!(local_path.exists());
+        assert!(!part_path_for(&local_path).exists());
+        assert!(updated.is_cached_offline);
+        assert_eq!(updated.cached_file_size_bytes, Some(payload.len() as u64));
+
+        // Verify Range 206 Partial Content serving directly from the offline file.
+        let resp = serve_local_file(
+            local_path,
+            "video/mp4".to_string(),
+            Some(ByteRangeSpec::FromTo {
+                start: 1024,
+                end: Some(4095),
+            }),
+            false,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok()),
+            Some(format!("bytes 1024-4095/{}", payload.len()).as_str())
+        );
+        assert_eq!(resp.body().as_slice(), &payload[1024..=4095]);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn offline_cache_cap_lru_eviction_and_management() {
+        let (root, db, _proxy, cache) = make_test_env();
+        let v1 = insert_sample_video(&db, "v1", "https://www.tiktok.com/@a/video/1");
+        let v2 = insert_sample_video(&db, "v2", "https://www.tiktok.com/@a/video/2");
+        let v3 = insert_sample_video(&db, "v3", "https://www.tiktok.com/@a/video/3");
+
+        let chunk_100kb = vec![0xABu8; 100 * 1024];
+        for (video, accessed_at) in [(&v1, 100i64), (&v2, 200i64), (&v3, 300i64)] {
+            let p = cache.video_path_for_canonical(&video.canonical_url);
+            std::fs::write(&p, &chunk_100kb).unwrap();
+            db.set_video_offline_cache(
+                &video.id,
+                &p.to_string_lossy(),
+                chunk_100kb.len() as u64,
+                accessed_at,
+            )
+            .unwrap();
+        }
+
+        // Cap of 210 KB allows 2 files and must evict v1 (oldest last_accessed_at = 100).
+        let report = cache
+            .enforce_cache_cap_bytes(&db, 210 * 1024, Some("v3"))
+            .unwrap();
+        assert_eq!(report.evicted_video_ids, vec!["v1".to_string()]);
+        assert_eq!(report.freed_bytes, 100 * 1024);
+        assert_eq!(report.remaining_bytes, 200 * 1024);
+
+        assert!(!db.get_video("v1").unwrap().unwrap().is_cached_offline);
+        assert!(!cache.video_path_for_canonical(&v1.canonical_url).exists());
+        assert!(db.get_video("v2").unwrap().unwrap().is_cached_offline);
+        assert!(db.get_video("v3").unwrap().unwrap().is_cached_offline);
+
+        // Remove single offline video v2.
+        let after_remove = cache.remove_offline_video(&db, "v2").unwrap();
+        assert!(!after_remove.is_cached_offline);
+        assert!(!cache.video_path_for_canonical(&v2.canonical_url).exists());
+
+        // Stats should report 1 video (v3 = 100 KB).
+        let stats = cache.get_cache_stats(&db).unwrap();
+        assert_eq!(stats.cached_video_count, 1);
+        assert_eq!(stats.cached_video_bytes, 100 * 1024);
+
+        // Clear remaining offline cache while preserving video library row.
+        let cleared = cache.clear_offline_cache(&db).unwrap();
+        assert_eq!(cleared.removed_video_count, 1);
+        assert_eq!(cleared.freed_bytes, 100 * 1024);
+        assert!(db.get_video("v3").unwrap().is_some());
+        assert!(!db.get_video("v3").unwrap().unwrap().is_cached_offline);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
