@@ -2,6 +2,9 @@ node_modules
 dist
 dist-ssr
 *.local
+*.jks
+*.keystore
+keystore.properties
 
 .cargo/config.toml
 referenceiconimage.jpg

@@ -5,6 +5,7 @@
 <br /><br />
 
 [![CI](https://github.com/TrevorWade/Hermit-Eyes/actions/workflows/ci.yml/badge.svg)](https://github.com/TrevorWade/Hermit-Eyes/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/TrevorWade/Hermit-Eyes?style=flat-square&color=2F91EB)](https://github.com/TrevorWade/Hermit-Eyes/releases/latest)
 ![Platforms](https://img.shields.io/badge/Platforms-Windows%20%26%20Android-2F91EB?style=flat-square)
 ![Tauri](https://img.shields.io/badge/Tauri-v2-24C8D8?style=flat-square&logo=tauri&logoColor=white)
 ![Rust](https://img.shields.io/badge/Rust-2021-orange?style=flat-square&logo=rust&logoColor=white)
@@ -15,9 +16,18 @@
 **Hermit Eyes** is a cross-platform short-form video hub and native link player for **Windows Desktop** and **Android**.
 Copy, paste, deep-link, or share links from TikTok, Instagram, YouTube Shorts, and Facebook Reels to watch and organize them inside one OLED workspace without switching between four separate social apps.
 
-[Features](#core-features) · [Supported Platforms](#supported-platforms--url-formats) · [Architecture](#architecture) · [Build from Source](#getting-started--building-from-source) · [Shortcuts](#controls--deep-links)
+[Download](#download) · [Features](#core-features) · [Supported Platforms](#supported-platforms--url-formats) · [Architecture](#architecture) · [Build from Source](#getting-started--building-from-source) · [Shortcuts](#controls--deep-links)
 
 </div>
+
+---
+
+## Download
+
+Grab prebuilt installers directly from the **[Latest GitHub Release](https://github.com/TrevorWade/Hermit-Eyes/releases/latest)**:
+
+- **Android:** Download `Hermit-Eyes-v0.1.0-android-universal.apk`, tap to open, and allow **"Install unknown apps"** for your browser if prompted.
+- **Windows:** Download and run `Hermit-Eyes-v0.1.0-windows-x64-setup.exe` (or `Hermit-Eyes-v0.1.0-windows-x64.msi`).
 
 ---
 
