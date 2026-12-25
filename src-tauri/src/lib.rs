@@ -1,3 +1,4 @@
+pub mod bounded_map;
 pub mod cache;
 pub mod db;
 #[cfg(desktop)]
@@ -52,6 +53,9 @@ fn get_stream_proxy_url(token: String) -> String {
 
 #[tauri::command]
 fn get_thumbnail_proxy_url(filename: String) -> String {
+    if !crate::proxy::is_valid_thumb_filename(&filename) {
+        return String::new();
+    }
     StreamProxyState::proxy_url_for_thumbnail(&filename)
 }
 

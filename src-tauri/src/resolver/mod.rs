@@ -353,13 +353,22 @@ impl LinkResolver {
             if let Ok(mut guard) = self.streams.write() {
                 guard.insert(extracted.canonical_url.clone(), stream.clone());
             }
-            let token =
-                self.proxy
-                    .register_remote(stream.url, stream.headers, stream.content_type);
-            (
-                PlaybackMode::DirectProxy,
-                Some(StreamProxyState::proxy_url_for_token(&token)),
-            )
+            match self
+                .proxy
+                .register_remote(stream.url, stream.headers, stream.content_type)
+            {
+                Ok(token) => (
+                    PlaybackMode::DirectProxy,
+                    Some(StreamProxyState::proxy_url_for_token(&token)),
+                ),
+                Err(err) => {
+                    diagnostics.direct_stream_found = false;
+                    diagnostics
+                        .extractor_notes
+                        .push(format!("Blocked unsafe direct stream URL: {err}"));
+                    (PlaybackMode::EmbedFallback, None)
+                }
+            }
         } else {
             (PlaybackMode::EmbedFallback, None)
         };

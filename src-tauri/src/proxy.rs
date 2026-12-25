@@ -1,20 +1,24 @@
-use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
-use reqwest::redirect::Policy;
 use tauri::http::{header, Method, Request, Response, StatusCode};
 use tauri::UriSchemeResponder;
+use url::Url;
 use uuid::Uuid;
 
+use crate::bounded_map::BoundedTtlMap;
+use crate::net;
 use crate::resolver::url_utils::DESKTOP_CHROME_UA;
 
 pub const STREAM_SCHEME: &str = "hermitstream";
 pub const MAX_OPEN_RANGE_CHUNK: u64 = 2 * 1024 * 1024;
 pub const MAX_NON_RANGE_SLICE_BYTES: usize = 25 * 1024 * 1024;
+pub const MAX_PROXY_SESSIONS: usize = 512;
+pub const PROXY_SESSION_TTL: Duration = Duration::from_secs(6 * 3600);
+const MAX_REDIRECT_HOPS: usize = 10;
 
 #[derive(Debug, Clone)]
 pub struct StreamSession {
@@ -32,7 +36,7 @@ pub enum ByteRangeSpec {
 
 #[derive(Clone)]
 pub struct StreamProxyState {
-    sessions: Arc<RwLock<HashMap<String, StreamSession>>>,
+    sessions: Arc<RwLock<BoundedTtlMap<String, StreamSession>>>,
     thumbs_dir: Arc<RwLock<Option<PathBuf>>>,
     client: reqwest::Client,
 }
@@ -45,16 +49,20 @@ impl Default for StreamProxyState {
 
 impl StreamProxyState {
     pub fn new() -> Self {
-        let client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(15))
-            .timeout(Duration::from_secs(45))
-            .redirect(Policy::limited(10))
-            .user_agent(DESKTOP_CHROME_UA)
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        let client = net::build_safe_client(
+            Duration::from_secs(15),
+            Duration::from_secs(45),
+            None,
+            None,
+            0,
+        )
+        .expect("failed to build SSRF-safe proxy HTTP client");
 
         Self {
-            sessions: Arc::new(RwLock::new(HashMap::new())),
+            sessions: Arc::new(RwLock::new(BoundedTtlMap::new(
+                MAX_PROXY_SESSIONS,
+                PROXY_SESSION_TTL,
+            ))),
             thumbs_dir: Arc::new(RwLock::new(None)),
             client,
         }
@@ -92,10 +100,11 @@ impl StreamProxyState {
         upstream_url: String,
         headers: Vec<(String, String)>,
         content_type: Option<String>,
-    ) -> String {
+    ) -> Result<String, String> {
+        let validated = net::validate_url_syntax(&upstream_url)?;
         let token = Uuid::new_v4().to_string();
         let session = StreamSession {
-            upstream_url: Some(upstream_url),
+            upstream_url: Some(validated.to_string()),
             local_path: None,
             headers,
             content_type: content_type.unwrap_or_else(|| "video/mp4".to_string()),
@@ -103,7 +112,7 @@ impl StreamProxyState {
         if let Ok(mut guard) = self.sessions.write() {
             guard.insert(token.clone(), session);
         }
-        token
+        Ok(token)
     }
 
     pub fn register_local(&self, local_path: PathBuf, content_type: Option<String>) -> String {
@@ -122,9 +131,9 @@ impl StreamProxyState {
 
     pub fn get_session(&self, token: &str) -> Option<StreamSession> {
         self.sessions
-            .read()
+            .write()
             .ok()
-            .and_then(|guard| guard.get(token).cloned())
+            .and_then(|mut guard| guard.get_cloned(&token.to_string()))
     }
 
     pub fn proxy_url_for_token(token: &str) -> String {
@@ -215,6 +224,21 @@ pub fn compute_bounded_range(
     (start, end)
 }
 
+pub fn clamp_suffix_range(suffix_len: u64, max_chunk: u64) -> u64 {
+    let cap = max_chunk.max(1);
+    suffix_len.min(cap)
+}
+
+pub fn allowed_cors_origin(origin: Option<&str>) -> Option<&'static str> {
+    match origin.map(str::trim) {
+        Some("tauri://localhost") => Some("tauri://localhost"),
+        Some("http://tauri.localhost") => Some("http://tauri.localhost"),
+        Some("https://tauri.localhost") => Some("https://tauri.localhost"),
+        Some("http://localhost:1420") => Some("http://localhost:1420"),
+        _ => None,
+    }
+}
+
 pub fn resolve_local_range(
     file_size: u64,
     spec: Option<ByteRangeSpec>,
@@ -230,8 +254,13 @@ pub fn resolve_local_range(
     let last_byte = file_size - 1;
     match spec {
         None => {
-            let (_, end) = compute_bounded_range(0, Some(last_byte), max_chunk.max(file_size));
-            Some((StatusCode::OK, 0, end))
+            let (_, end) = compute_bounded_range(0, Some(last_byte), max_chunk);
+            let status = if end < last_byte {
+                StatusCode::PARTIAL_CONTENT
+            } else {
+                StatusCode::OK
+            };
+            Some((status, 0, end))
         }
         Some(ByteRangeSpec::FromTo { start, end }) => {
             if start >= file_size {
@@ -241,7 +270,8 @@ pub fn resolve_local_range(
             Some((StatusCode::PARTIAL_CONTENT, s, e.min(last_byte)))
         }
         Some(ByteRangeSpec::Suffix { len }) => {
-            let start = file_size.saturating_sub(len);
+            let clamped = clamp_suffix_range(len, max_chunk);
+            let start = file_size.saturating_sub(clamped);
             let (s, e) = compute_bounded_range(start, Some(last_byte), max_chunk);
             Some((StatusCode::PARTIAL_CONTENT, s, e.min(last_byte)))
         }
@@ -252,9 +282,24 @@ pub fn is_expired_upstream_status(status: u16) -> bool {
     matches!(status, 401 | 403 | 404 | 410)
 }
 
-fn with_cors_headers(builder: tauri::http::response::Builder) -> tauri::http::response::Builder {
+fn sanitize_url_for_log(url: &Url) -> String {
+    format!(
+        "{}://{}{}",
+        url.scheme(),
+        url.host_str().unwrap_or(""),
+        url.path()
+    )
+}
+
+fn with_cors_headers(
+    mut builder: tauri::http::response::Builder,
+    origin: Option<&str>,
+) -> tauri::http::response::Builder {
+    if let Some(allowed) = allowed_cors_origin(origin) {
+        builder = builder.header(header::ACCESS_CONTROL_ALLOW_ORIGIN, allowed);
+    }
     builder
-        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+        .header(header::VARY, "Origin")
         .header(header::ACCESS_CONTROL_ALLOW_METHODS, "GET, HEAD, OPTIONS")
         .header(
             header::ACCESS_CONTROL_ALLOW_HEADERS,
@@ -264,20 +309,49 @@ fn with_cors_headers(builder: tauri::http::response::Builder) -> tauri::http::re
             header::ACCESS_CONTROL_EXPOSE_HEADERS,
             "Content-Range, Content-Length, Accept-Ranges, X-Hermit-Stream-Expired",
         )
-        .header(header::CACHE_CONTROL, "no-store")
+}
+
+fn apply_cors_headers(response: &mut Response<Vec<u8>>, origin: Option<&str>) {
+    let headers = response.headers_mut();
+    if let Some(allowed) = allowed_cors_origin(origin) {
+        if let Ok(val) = tauri::http::HeaderValue::from_str(allowed) {
+            headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, val);
+        }
+    } else {
+        headers.remove(header::ACCESS_CONTROL_ALLOW_ORIGIN);
+    }
+    headers.insert(header::VARY, tauri::http::HeaderValue::from_static("Origin"));
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_METHODS,
+        tauri::http::HeaderValue::from_static("GET, HEAD, OPTIONS"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_HEADERS,
+        tauri::http::HeaderValue::from_static("Range, Content-Type, Accept"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_EXPOSE_HEADERS,
+        tauri::http::HeaderValue::from_static(
+            "Content-Range, Content-Length, Accept-Ranges, X-Hermit-Stream-Expired",
+        ),
+    );
 }
 
 fn simple_response(status: StatusCode, body: impl Into<Vec<u8>>) -> Response<Vec<u8>> {
-    with_cors_headers(Response::builder().status(status))
+    Response::builder()
+        .status(status)
         .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-store")
         .body(body.into())
         .unwrap_or_else(|_| Response::new(Vec::new()))
 }
 
 fn expired_response(upstream_status: u16) -> Response<Vec<u8>> {
-    with_cors_headers(Response::builder().status(StatusCode::GONE))
+    Response::builder()
+        .status(StatusCode::GONE)
         .header("X-Hermit-Stream-Expired", "1")
         .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-store")
         .body(format!("upstream stream expired or rejected ({upstream_status})").into_bytes())
         .unwrap_or_else(|_| Response::new(Vec::new()))
 }
@@ -287,10 +361,20 @@ pub fn handle_protocol_request(
     request: Request<Vec<u8>>,
     responder: UriSchemeResponder,
 ) {
+    let origin = request
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+
     if request.method() == Method::OPTIONS {
-        let resp = with_cors_headers(Response::builder().status(StatusCode::NO_CONTENT))
-            .body(Vec::new())
-            .unwrap_or_else(|_| Response::new(Vec::new()));
+        let resp = with_cors_headers(
+            Response::builder().status(StatusCode::NO_CONTENT),
+            origin.as_deref(),
+        )
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Vec::new())
+        .unwrap_or_else(|_| Response::new(Vec::new()));
         responder.respond(resp);
         return;
     }
@@ -300,22 +384,27 @@ pub fn handle_protocol_request(
 
     if let Some(thumb_name) = trimmed_path.strip_prefix("thumb/") {
         if !is_valid_thumb_filename(thumb_name) {
-            responder.respond(simple_response(
+            let mut resp = simple_response(
                 StatusCode::BAD_REQUEST,
                 b"invalid thumbnail filename".to_vec(),
-            ));
+            );
+            apply_cors_headers(&mut resp, origin.as_deref());
+            responder.respond(resp);
             return;
         }
         let Some(thumbs_dir) = state.thumbs_dir() else {
-            responder.respond(simple_response(
+            let mut resp = simple_response(
                 StatusCode::NOT_FOUND,
                 b"thumbnail directory not initialized".to_vec(),
-            ));
+            );
+            apply_cors_headers(&mut resp, origin.as_deref());
+            responder.respond(resp);
             return;
         };
         let thumb_path = thumbs_dir.join(thumb_name);
         tauri::async_runtime::spawn(async move {
-            let response = serve_thumbnail_file(thumb_path, is_head).await;
+            let mut response = serve_thumbnail_file(thumb_path, is_head).await;
+            apply_cors_headers(&mut response, origin.as_deref());
             responder.respond(response);
         });
         return;
@@ -328,18 +417,16 @@ pub fn handle_protocol_request(
         .to_string();
 
     if token.is_empty() {
-        responder.respond(simple_response(
-            StatusCode::BAD_REQUEST,
-            b"missing stream token".to_vec(),
-        ));
+        let mut resp = simple_response(StatusCode::BAD_REQUEST, b"missing stream token".to_vec());
+        apply_cors_headers(&mut resp, origin.as_deref());
+        responder.respond(resp);
         return;
     }
 
     let Some(session) = state.get_session(&token) else {
-        responder.respond(simple_response(
-            StatusCode::NOT_FOUND,
-            b"unknown stream token".to_vec(),
-        ));
+        let mut resp = simple_response(StatusCode::NOT_FOUND, b"unknown stream token".to_vec());
+        apply_cors_headers(&mut resp, origin.as_deref());
+        responder.respond(resp);
         return;
     };
 
@@ -350,7 +437,7 @@ pub fn handle_protocol_request(
         .and_then(parse_range_header);
 
     tauri::async_runtime::spawn(async move {
-        let response = if let Some(local_path) = session.local_path {
+        let mut response = if let Some(local_path) = session.local_path {
             serve_local_file(local_path, session.content_type, range_spec, is_head).await
         } else if let Some(upstream_url) = session.upstream_url {
             serve_remote_stream(
@@ -366,6 +453,7 @@ pub fn handle_protocol_request(
             simple_response(StatusCode::NOT_FOUND, b"empty stream session".to_vec())
         };
 
+        apply_cors_headers(&mut response, origin.as_deref());
         responder.respond(response);
     });
 }
@@ -419,7 +507,8 @@ pub(crate) async fn serve_thumbnail_file(path: PathBuf, is_head: bool) -> Respon
             }
         };
 
-        with_cors_headers(Response::builder().status(StatusCode::OK))
+        Response::builder()
+            .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, content_type)
             .header(header::CONTENT_LENGTH, len.to_string())
             .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable")
@@ -464,25 +553,42 @@ pub(crate) async fn serve_local_file(
             match resolve_local_range(file_size, range_spec, MAX_OPEN_RANGE_CHUNK) {
                 Some(v) => v,
                 None => {
-                    return with_cors_headers(
-                        Response::builder().status(StatusCode::RANGE_NOT_SATISFIABLE),
-                    )
-                    .header(header::CONTENT_RANGE, format!("bytes */{file_size}"))
-                    .body(Vec::new())
-                    .unwrap_or_else(|_| Response::new(Vec::new()));
+                    return Response::builder()
+                        .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                        .header(header::CONTENT_RANGE, format!("bytes */{file_size}"))
+                        .header(header::CACHE_CONTROL, "no-store")
+                        .body(Vec::new())
+                        .unwrap_or_else(|_| Response::new(Vec::new()));
                 }
             };
 
         if file_size == 0 {
-            return with_cors_headers(Response::builder().status(status))
+            return Response::builder()
+                .status(status)
                 .header(header::CONTENT_TYPE, content_type)
                 .header(header::ACCEPT_RANGES, "bytes")
                 .header(header::CONTENT_LENGTH, "0")
+                .header(header::CACHE_CONTROL, "no-store")
                 .body(Vec::new())
                 .unwrap_or_else(|_| Response::new(Vec::new()));
         }
 
-        let target_len = (end - start + 1) as usize;
+        let target_len = match end
+            .checked_sub(start)
+            .and_then(|d| d.checked_add(1))
+            .and_then(|n| usize::try_from(n).ok())
+        {
+            Some(len) => len,
+            None => {
+                return Response::builder()
+                    .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                    .header(header::CONTENT_RANGE, format!("bytes */{file_size}"))
+                    .header(header::CACHE_CONTROL, "no-store")
+                    .body(Vec::new())
+                    .unwrap_or_else(|_| Response::new(Vec::new()));
+            }
+        };
+
         let body = if is_head {
             Vec::new()
         } else {
@@ -511,12 +617,33 @@ pub(crate) async fn serve_local_file(
         };
 
         let actual_len = if is_head { target_len } else { body.len() };
-        let actual_end = start.saturating_add(actual_len.saturating_sub(1) as u64);
+        if actual_len == 0 {
+            if status == StatusCode::PARTIAL_CONTENT {
+                return Response::builder()
+                    .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                    .header(header::CONTENT_RANGE, format!("bytes */{file_size}"))
+                    .header(header::CACHE_CONTROL, "no-store")
+                    .body(Vec::new())
+                    .unwrap_or_else(|_| Response::new(Vec::new()));
+            }
+            return Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, content_type)
+                .header(header::ACCEPT_RANGES, "bytes")
+                .header(header::CONTENT_LENGTH, "0")
+                .header(header::CACHE_CONTROL, "no-store")
+                .body(Vec::new())
+                .unwrap_or_else(|_| Response::new(Vec::new()));
+        }
 
-        let mut builder = with_cors_headers(Response::builder().status(status))
+        let actual_end = start.saturating_add((actual_len - 1) as u64);
+
+        let mut builder = Response::builder()
+            .status(status)
             .header(header::CONTENT_TYPE, content_type)
             .header(header::ACCEPT_RANGES, "bytes")
-            .header(header::CONTENT_LENGTH, actual_len.to_string());
+            .header(header::CONTENT_LENGTH, actual_len.to_string())
+            .header(header::CACHE_CONTROL, "no-store");
 
         if status == StatusCode::PARTIAL_CONTENT {
             builder = builder.header(
@@ -539,6 +666,11 @@ pub(crate) async fn serve_local_file(
     })
 }
 
+enum RequestedRange {
+    FromTo(u64, u64),
+    Suffix(u64),
+}
+
 async fn serve_remote_stream(
     client: &reqwest::Client,
     upstream_url: &str,
@@ -547,6 +679,14 @@ async fn serve_remote_stream(
     range_spec: Option<ByteRangeSpec>,
     is_head: bool,
 ) -> Response<Vec<u8>> {
+    let mut current_url = match net::validate_url_syntax(upstream_url) {
+        Ok(url) => url,
+        Err(err) => {
+            tracing::warn!(error = %err, "Blocked invalid upstream proxy URL");
+            return simple_response(StatusCode::BAD_GATEWAY, b"Upstream stream failed".to_vec());
+        }
+    };
+
     let mut headers = HeaderMap::new();
     for (k, v) in session_headers {
         if let (Ok(name), Ok(val)) = (
@@ -556,6 +696,12 @@ async fn serve_remote_stream(
             headers.insert(name, val);
         }
     }
+    if !headers.contains_key(reqwest::header::USER_AGENT) {
+        headers.insert(
+            reqwest::header::USER_AGENT,
+            HeaderValue::from_static(DESKTOP_CHROME_UA),
+        );
+    }
 
     let requested_range = match range_spec {
         Some(ByteRangeSpec::FromTo { start, end }) => {
@@ -563,30 +709,102 @@ async fn serve_remote_stream(
             if let Ok(val) = HeaderValue::from_str(&format!("bytes={s}-{e}")) {
                 headers.insert(reqwest::header::RANGE, val);
             }
-            Some((s, e))
+            Some(RequestedRange::FromTo(s, e))
         }
         Some(ByteRangeSpec::Suffix { len }) => {
-            if let Ok(val) = HeaderValue::from_str(&format!("bytes=-{len}")) {
+            let clamped = clamp_suffix_range(len, MAX_OPEN_RANGE_CHUNK);
+            if let Ok(val) = HeaderValue::from_str(&format!("bytes=-{clamped}")) {
                 headers.insert(reqwest::header::RANGE, val);
             }
-            None
+            Some(RequestedRange::Suffix(clamped))
         }
         None => None,
     };
 
-    let req = if is_head {
-        client.head(upstream_url)
-    } else {
-        client.get(upstream_url)
-    };
+    let upstream = {
+        let mut hops = 0usize;
+        loop {
+            let req = if is_head {
+                client.head(current_url.as_str())
+            } else {
+                client.get(current_url.as_str())
+            };
 
-    let upstream = match req.headers(headers).send().await {
-        Ok(res) => res,
-        Err(err) => {
-            return simple_response(
-                StatusCode::BAD_GATEWAY,
-                format!("upstream stream request failed: {err}").into_bytes(),
-            );
+            let resp = match req.headers(headers.clone()).send().await {
+                Ok(res) => res,
+                Err(err) => {
+                    tracing::warn!(
+                        url = %sanitize_url_for_log(&current_url),
+                        error = %err,
+                        "Upstream stream request failed"
+                    );
+                    return simple_response(
+                        StatusCode::BAD_GATEWAY,
+                        b"Upstream stream failed".to_vec(),
+                    );
+                }
+            };
+
+            let status_code = resp.status().as_u16();
+            if matches!(status_code, 301 | 302 | 303 | 307 | 308) {
+                let Some(location) = resp
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                else {
+                    break resp;
+                };
+
+                if hops >= MAX_REDIRECT_HOPS {
+                    tracing::warn!(
+                        url = %sanitize_url_for_log(&current_url),
+                        "Upstream stream exceeded maximum redirect hops"
+                    );
+                    return simple_response(
+                        StatusCode::BAD_GATEWAY,
+                        b"Upstream stream failed".to_vec(),
+                    );
+                }
+
+                let next_url = match current_url.join(location) {
+                    Ok(u) => u,
+                    Err(err) => {
+                        tracing::warn!(
+                            url = %sanitize_url_for_log(&current_url),
+                            error = %err,
+                            "Upstream stream returned invalid redirect Location"
+                        );
+                        return simple_response(
+                            StatusCode::BAD_GATEWAY,
+                            b"Upstream stream failed".to_vec(),
+                        );
+                    }
+                };
+
+                if let Err(err) = net::validate_url_syntax(next_url.as_str()) {
+                    tracing::warn!(
+                        url = %sanitize_url_for_log(&next_url),
+                        error = %err,
+                        "Blocked unsafe upstream redirect target"
+                    );
+                    return simple_response(
+                        StatusCode::BAD_GATEWAY,
+                        b"Upstream stream failed".to_vec(),
+                    );
+                }
+
+                if net::should_strip_sensitive_headers(&current_url, &next_url) {
+                    headers.remove(reqwest::header::COOKIE);
+                    headers.remove(reqwest::header::AUTHORIZATION);
+                    headers.remove(reqwest::header::PROXY_AUTHORIZATION);
+                }
+
+                current_url = next_url;
+                hops += 1;
+                continue;
+            }
+
+            break resp;
         }
     };
 
@@ -616,9 +834,11 @@ async fn serve_remote_stream(
 
     if is_head {
         let status = StatusCode::from_u16(upstream_status).unwrap_or(StatusCode::OK);
-        let mut builder = with_cors_headers(Response::builder().status(status))
+        let mut builder = Response::builder()
+            .status(status)
             .header(header::CONTENT_TYPE, content_type)
-            .header(header::ACCEPT_RANGES, "bytes");
+            .header(header::ACCEPT_RANGES, "bytes")
+            .header(header::CACHE_CONTROL, "no-store");
         if let Some(len) = upstream_content_length {
             builder = builder.header(header::CONTENT_LENGTH, len.to_string());
         }
@@ -630,40 +850,35 @@ async fn serve_remote_stream(
             .unwrap_or_else(|_| Response::new(Vec::new()));
     }
 
-    if upstream_status == StatusCode::OK.as_u16() {
-        if let Some(len) = upstream_content_length {
-            if requested_range.is_some() && len as usize > MAX_NON_RANGE_SLICE_BYTES {
-                return simple_response(
-                    StatusCode::BAD_GATEWAY,
-                    b"upstream ignored Range header on oversized media".to_vec(),
-                );
-            }
-        }
-    }
-
-    let body_bytes = match upstream.bytes().await {
-        Ok(bytes) => bytes.to_vec(),
+    let body_bytes = match net::read_body_limited(upstream, MAX_NON_RANGE_SLICE_BYTES).await {
+        Ok(bytes) => bytes,
         Err(err) => {
-            return simple_response(
-                StatusCode::BAD_GATEWAY,
-                format!("reading upstream stream failed: {err}").into_bytes(),
+            tracing::warn!(
+                url = %sanitize_url_for_log(&current_url),
+                error = %err,
+                "Reading upstream stream failed"
             );
+            let msg = if err.contains("exceeded maximum") {
+                b"Upstream response exceeded limit".as_slice()
+            } else {
+                b"Upstream stream failed".as_slice()
+            };
+            return simple_response(StatusCode::BAD_GATEWAY, msg.to_vec());
         }
     };
 
     if upstream_status == StatusCode::PARTIAL_CONTENT.as_u16() {
-        let mut builder = with_cors_headers(Response::builder().status(StatusCode::PARTIAL_CONTENT))
+        let mut builder = Response::builder()
+            .status(StatusCode::PARTIAL_CONTENT)
             .header(header::CONTENT_TYPE, content_type)
             .header(header::ACCEPT_RANGES, "bytes")
-            .header(header::CONTENT_LENGTH, body_bytes.len().to_string());
+            .header(header::CONTENT_LENGTH, body_bytes.len().to_string())
+            .header(header::CACHE_CONTROL, "no-store");
         if let Some(cr) = upstream_content_range {
             builder = builder.header(header::CONTENT_RANGE, cr);
-        } else if let Some((s, _)) = requested_range {
+        } else if let Some(RequestedRange::FromTo(s, _)) = requested_range {
             let e = s.saturating_add(body_bytes.len().saturating_sub(1) as u64);
-            let total = upstream_content_length
-                .map(|t| t.to_string())
-                .unwrap_or_else(|| "*".to_string());
-            builder = builder.header(header::CONTENT_RANGE, format!("bytes {s}-{e}/{total}"));
+            builder = builder.header(header::CONTENT_RANGE, format!("bytes {s}-{e}/*"));
         }
         return builder
             .body(body_bytes)
@@ -672,36 +887,69 @@ async fn serve_remote_stream(
 
     // If upstream ignored Range and returned 200 OK, slice in memory so Android WebView receives 206.
     if upstream_status == StatusCode::OK.as_u16() {
-        if let Some((start, end)) = requested_range {
+        if let Some(req_range) = requested_range {
             let total = body_bytes.len() as u64;
-            if start >= total {
-                return with_cors_headers(
-                    Response::builder().status(StatusCode::RANGE_NOT_SATISFIABLE),
-                )
-                .header(header::CONTENT_RANGE, format!("bytes */{total}"))
-                .body(Vec::new())
-                .unwrap_or_else(|_| Response::new(Vec::new()));
+            match req_range {
+                RequestedRange::FromTo(start, end) => {
+                    if start >= total {
+                        return Response::builder()
+                            .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                            .header(header::CONTENT_RANGE, format!("bytes */{total}"))
+                            .header(header::CACHE_CONTROL, "no-store")
+                            .body(Vec::new())
+                            .unwrap_or_else(|_| Response::new(Vec::new()));
+                    }
+                    let clamped_end = end.min(total - 1);
+                    let slice = body_bytes[start as usize..=clamped_end as usize].to_vec();
+                    return Response::builder()
+                        .status(StatusCode::PARTIAL_CONTENT)
+                        .header(header::CONTENT_TYPE, content_type)
+                        .header(header::ACCEPT_RANGES, "bytes")
+                        .header(header::CONTENT_LENGTH, slice.len().to_string())
+                        .header(
+                            header::CONTENT_RANGE,
+                            format!("bytes {start}-{clamped_end}/{total}"),
+                        )
+                        .header(header::CACHE_CONTROL, "no-store")
+                        .body(slice)
+                        .unwrap_or_else(|_| Response::new(Vec::new()));
+                }
+                RequestedRange::Suffix(clamped_len) => {
+                    if total == 0 {
+                        return Response::builder()
+                            .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                            .header(header::CONTENT_RANGE, "bytes */0")
+                            .header(header::CACHE_CONTROL, "no-store")
+                            .body(Vec::new())
+                            .unwrap_or_else(|_| Response::new(Vec::new()));
+                    }
+                    let start = total.saturating_sub(clamped_len);
+                    let clamped_end = total - 1;
+                    let slice = body_bytes[start as usize..].to_vec();
+                    return Response::builder()
+                        .status(StatusCode::PARTIAL_CONTENT)
+                        .header(header::CONTENT_TYPE, content_type)
+                        .header(header::ACCEPT_RANGES, "bytes")
+                        .header(header::CONTENT_LENGTH, slice.len().to_string())
+                        .header(
+                            header::CONTENT_RANGE,
+                            format!("bytes {start}-{clamped_end}/{total}"),
+                        )
+                        .header(header::CACHE_CONTROL, "no-store")
+                        .body(slice)
+                        .unwrap_or_else(|_| Response::new(Vec::new()));
+                }
             }
-            let clamped_end = end.min(total - 1);
-            let slice = body_bytes[start as usize..=clamped_end as usize].to_vec();
-            return with_cors_headers(Response::builder().status(StatusCode::PARTIAL_CONTENT))
-                .header(header::CONTENT_TYPE, content_type)
-                .header(header::ACCEPT_RANGES, "bytes")
-                .header(header::CONTENT_LENGTH, slice.len().to_string())
-                .header(
-                    header::CONTENT_RANGE,
-                    format!("bytes {start}-{clamped_end}/{total}"),
-                )
-                .body(slice)
-                .unwrap_or_else(|_| Response::new(Vec::new()));
         }
     }
 
     let status = StatusCode::from_u16(upstream_status).unwrap_or(StatusCode::OK);
-    with_cors_headers(Response::builder().status(status))
+    Response::builder()
+        .status(status)
         .header(header::CONTENT_TYPE, content_type)
         .header(header::ACCEPT_RANGES, "bytes")
         .header(header::CONTENT_LENGTH, body_bytes.len().to_string())
+        .header(header::CACHE_CONTROL, "no-store")
         .body(body_bytes)
         .unwrap_or_else(|_| Response::new(Vec::new()))
 }
@@ -810,5 +1058,135 @@ mod tests {
             Some("bytes")
         );
         assert_eq!(resp.body().as_slice(), &payload[10..=24]);
+    }
+
+    #[test]
+    fn cors_allowlist_accepts_app_origins_and_rejects_others() {
+        assert_eq!(
+            allowed_cors_origin(Some("tauri://localhost")),
+            Some("tauri://localhost")
+        );
+        assert_eq!(
+            allowed_cors_origin(Some("http://tauri.localhost")),
+            Some("http://tauri.localhost")
+        );
+        assert_eq!(
+            allowed_cors_origin(Some("https://tauri.localhost")),
+            Some("https://tauri.localhost")
+        );
+        assert_eq!(
+            allowed_cors_origin(Some("http://localhost:1420")),
+            Some("http://localhost:1420")
+        );
+        assert_eq!(allowed_cors_origin(Some("https://evil.example")), None);
+        assert_eq!(allowed_cors_origin(Some("null")), None);
+        assert_eq!(allowed_cors_origin(None), None);
+    }
+
+    #[tokio::test]
+    async fn thumbnail_response_has_single_immutable_cache_control() {
+        let temp_path =
+            std::env::temp_dir().join(format!("{}.jpg", "a".repeat(64)));
+        std::fs::write(&temp_path, b"fake-jpeg").unwrap();
+
+        let resp = serve_thumbnail_file(temp_path.clone(), false).await;
+        let _ = std::fs::remove_file(&temp_path);
+
+        assert_eq!(resp.status(), StatusCode::OK);
+        let cache_headers: Vec<&str> = resp
+            .headers()
+            .get_all(header::CACHE_CONTROL)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect();
+        assert_eq!(cache_headers.len(), 1);
+        assert!(cache_headers[0].contains("immutable"));
+        assert!(!cache_headers[0].contains("no-store"));
+    }
+
+    #[test]
+    fn suffix_range_clamped_to_open_range_chunk() {
+        assert_eq!(clamp_suffix_range(512, MAX_OPEN_RANGE_CHUNK), 512);
+        assert_eq!(
+            clamp_suffix_range(MAX_OPEN_RANGE_CHUNK * 10, MAX_OPEN_RANGE_CHUNK),
+            MAX_OPEN_RANGE_CHUNK
+        );
+        assert_eq!(
+            resolve_local_range(5000, Some(ByteRangeSpec::Suffix { len: 4000 }), 2048),
+            Some((StatusCode::PARTIAL_CONTENT, 2952, 4999))
+        );
+    }
+
+    #[tokio::test]
+    async fn local_non_range_request_is_bounded_and_handles_zero_byte_file() {
+        let empty_path =
+            std::env::temp_dir().join(format!("hermit_proxy_empty_{}.mp4", Uuid::new_v4()));
+        std::fs::write(&empty_path, b"").unwrap();
+        let empty_resp = serve_local_file(
+            empty_path.clone(),
+            "video/mp4".to_string(),
+            None,
+            false,
+        )
+        .await;
+        let empty_range_resp = serve_local_file(
+            empty_path.clone(),
+            "video/mp4".to_string(),
+            Some(ByteRangeSpec::FromTo { start: 0, end: None }),
+            false,
+        )
+        .await;
+        let _ = std::fs::remove_file(&empty_path);
+
+        assert_eq!(empty_resp.status(), StatusCode::OK);
+        assert!(empty_resp.body().is_empty());
+        assert_eq!(
+            empty_resp
+                .headers()
+                .get(header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok()),
+            Some("0")
+        );
+        assert_eq!(empty_range_resp.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+
+        let large_size = MAX_OPEN_RANGE_CHUNK + 128;
+        let large_path =
+            std::env::temp_dir().join(format!("hermit_proxy_large_{}.mp4", Uuid::new_v4()));
+        std::fs::write(&large_path, vec![7u8; large_size as usize]).unwrap();
+        let large_resp = serve_local_file(
+            large_path.clone(),
+            "video/mp4".to_string(),
+            None,
+            false,
+        )
+        .await;
+        let _ = std::fs::remove_file(&large_path);
+
+        assert_eq!(large_resp.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(large_resp.body().len() as u64, MAX_OPEN_RANGE_CHUNK);
+        assert_eq!(
+            large_resp
+                .headers()
+                .get(header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok()),
+            Some(format!("bytes 0-{}/{}", MAX_OPEN_RANGE_CHUNK - 1, large_size).as_str())
+        );
+    }
+
+    #[test]
+    fn register_remote_rejects_loopback_and_non_http_urls() {
+        let proxy = StreamProxyState::new();
+        assert!(proxy
+            .register_remote("http://127.0.0.1:8080/video.mp4".to_string(), vec![], None)
+            .is_err());
+        assert!(proxy
+            .register_remote("http://localhost/video.mp4".to_string(), vec![], None)
+            .is_err());
+        assert!(proxy
+            .register_remote("file:///etc/passwd".to_string(), vec![], None)
+            .is_err());
+        assert!(proxy
+            .register_remote("https://cdn.example.com/video.mp4".to_string(), vec![], None)
+            .is_ok());
     }
 }
