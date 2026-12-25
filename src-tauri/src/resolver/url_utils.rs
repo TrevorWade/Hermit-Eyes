@@ -8,7 +8,7 @@ use scraper::{Html, Selector};
 use url::Url;
 
 use crate::models::{Platform, ResolverError};
-use crate::net::{build_safe_client, read_text_limited, MAX_HTML_BYTES};
+use crate::net::{build_safe_client, read_text_limited, validate_url_syntax, MAX_HTML_BYTES};
 
 pub const DESKTOP_CHROME_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
@@ -238,7 +238,48 @@ pub fn build_http_client(
     .map_err(|e| ResolverError::NetworkError(format!("failed to build http client: {e}")))
 }
 
+fn is_security_or_redirect_error(err: &reqwest::Error) -> bool {
+    if err.is_redirect() {
+        return true;
+    }
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(source) = current {
+        if let Some(io_err) = source.downcast_ref::<std::io::Error>() {
+            if io_err.kind() == std::io::ErrorKind::PermissionDenied {
+                return true;
+            }
+        }
+        current = source.source();
+    }
+    let msg = err.to_string();
+    msg.contains("Blocked disallowed")
+        || msg.contains("Blocked DNS resolution")
+        || msg.contains("Disallowed URL scheme")
+        || msg.contains("Disallowed host")
+        || msg.contains("Disallowed IP address")
+        || msg.contains("embedded credentials")
+}
+
+fn reset_redirect_trail_for_retry(redirect_trail: Option<&Arc<Mutex<Vec<String>>>>, url: &str) {
+    if let Some(trail) = redirect_trail {
+        if let Ok(mut guard) = trail.lock() {
+            guard.clear();
+            guard.push(url.to_string());
+        }
+    }
+}
+
 pub async fn resolve_redirect_location_only(
+    client: &reqwest::Client,
+    url: &str,
+    headers: HeaderMap,
+    redirect_trail: Option<&Arc<Mutex<Vec<String>>>>,
+) -> Result<(Url, Vec<String>, u16), ResolverError> {
+    let validated = validate_url_syntax(url).map_err(ResolverError::InvalidInput)?;
+    resolve_redirect_location_inner(client, validated.as_str(), headers, redirect_trail).await
+}
+
+async fn resolve_redirect_location_inner(
     client: &reqwest::Client,
     url: &str,
     headers: HeaderMap,
@@ -255,12 +296,28 @@ pub async fn resolve_redirect_location_only(
     let head_result = client.head(url).headers(headers.clone()).send().await;
     let response = match head_result {
         Ok(resp) if resp.url().as_str() != url || resp.status().is_success() => resp,
-        _ => client
-            .get(url)
-            .headers(headers)
-            .send()
-            .await
-            .map_err(|e| classify_reqwest_error(&format!("GET {url} failed"), &e))?,
+        Ok(resp) => {
+            drop(resp);
+            reset_redirect_trail_for_retry(redirect_trail, url);
+            client
+                .get(url)
+                .headers(headers)
+                .send()
+                .await
+                .map_err(|e| classify_reqwest_error(&format!("GET {url} failed"), &e))?
+        }
+        Err(err) if is_security_or_redirect_error(&err) => {
+            return Err(classify_reqwest_error(&format!("HEAD {url} blocked"), &err));
+        }
+        Err(_) => {
+            reset_redirect_trail_for_retry(redirect_trail, url);
+            client
+                .get(url)
+                .headers(headers)
+                .send()
+                .await
+                .map_err(|e| classify_reqwest_error(&format!("GET {url} failed"), &e))?
+        }
     };
 
     let status = response.status().as_u16();
@@ -286,6 +343,9 @@ pub async fn follow_redirects_with_body(
     headers: HeaderMap,
     redirect_trail: Option<&Arc<Mutex<Vec<String>>>>,
 ) -> Result<(Url, Vec<String>, u16, String), ResolverError> {
+    let validated = validate_url_syntax(url).map_err(ResolverError::InvalidInput)?;
+    let url = validated.as_str();
+
     if let Some(trail) = redirect_trail {
         if let Ok(mut guard) = trail.lock() {
             if guard.is_empty() {
@@ -423,5 +483,140 @@ mod tests {
             Some(ResolverError::RateLimited(_))
         ));
         assert!(classify_http_status(200, "ok").is_none());
+    }
+
+    #[tokio::test]
+    async fn redirect_helpers_reject_loopback_literal_ip_immediately() {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let trail = Arc::new(Mutex::new(Vec::new()));
+
+        for bad_url in [
+            "http://127.0.0.1/",
+            "http://[::ffff:127.0.0.1]/",
+            "file:///etc/passwd",
+        ] {
+            let err1 = resolve_redirect_location_only(&client, bad_url, HeaderMap::new(), Some(&trail))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err1, ResolverError::InvalidInput(_)),
+                "expected InvalidInput from resolve_redirect_location_only for {bad_url}, got {err1:?}"
+            );
+
+            let err2 = follow_redirects_with_body(&client, bad_url, HeaderMap::new(), Some(&trail))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err2, ResolverError::InvalidInput(_)),
+                "expected InvalidInput from follow_redirects_with_body for {bad_url}, got {err2:?}"
+            );
+        }
+        assert!(trail.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn head_redirect_ssrf_error_does_not_retry_with_get() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let methods = Arc::new(Mutex::new(Vec::<String>::new()));
+        let methods_srv = methods.clone();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 512];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let first_line = String::from_utf8_lossy(&buf[..n])
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                let method = first_line.split_whitespace().next().unwrap_or("").to_string();
+                methods_srv.lock().unwrap().push(method);
+                let resp = "HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest/meta-data/\r\nConnection: close\r\n\r\n";
+                let _ = socket.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let trail = Arc::new(Mutex::new(Vec::new()));
+        let trail_cb = trail.clone();
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+                if let Err(reason) = validate_url_syntax(attempt.url().as_str()) {
+                    return attempt.error(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        reason,
+                    ));
+                }
+                trail_cb.lock().unwrap().push(attempt.url().to_string());
+                attempt.follow()
+            }))
+            .build()
+            .unwrap();
+
+        let url = format!("http://{addr}/start");
+        let err = resolve_redirect_location_inner(&client, &url, HeaderMap::new(), Some(&trail))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ResolverError::NetworkError(_)), "got {err:?}");
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "HEAD error must not retry with GET");
+        assert_eq!(*methods.lock().unwrap(), vec!["HEAD".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn head_405_falls_back_to_get_without_duplicate_trail_entries() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let methods = Arc::new(Mutex::new(Vec::<String>::new()));
+        let methods_srv = methods.clone();
+
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 512];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let first_line = String::from_utf8_lossy(&buf[..n])
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                let method = first_line.split_whitespace().next().unwrap_or("").to_string();
+                methods_srv.lock().unwrap().push(method.clone());
+                let resp = if method == "HEAD" {
+                    "HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\n\r\n"
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                };
+                let _ = socket.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let trail = Arc::new(Mutex::new(Vec::new()));
+        let url = format!("http://{addr}/short");
+        let (final_url, chain, status) =
+            resolve_redirect_location_inner(&client, &url, HeaderMap::new(), Some(&trail))
+                .await
+                .unwrap();
+
+        assert_eq!(status, 200);
+        assert_eq!(final_url.as_str(), url);
+        assert_eq!(chain, vec![url.clone()]);
+        assert_eq!(
+            *methods.lock().unwrap(),
+            vec!["HEAD".to_string(), "GET".to_string()]
+        );
     }
 }

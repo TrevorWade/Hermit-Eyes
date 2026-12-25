@@ -19,6 +19,7 @@ use crate::models::{
     CaptionCue, CaptionTrackInfo, Platform, PlaybackMode, ResolveDiagnostics, ResolvedMedia,
     ResolverError, VideoCaptionsResponse,
 };
+use crate::net::validate_url_syntax;
 use crate::proxy::StreamProxyState;
 
 use self::captions::{fetch_and_parse_captions, select_preferred_track, ExtractedSubtitle};
@@ -132,7 +133,7 @@ impl LinkResolver {
             .unwrap_or_default();
 
         if tracks.is_empty() {
-            let parsed = Url::parse(canonical_url)
+            let parsed = validate_url_syntax(canonical_url)
                 .map_err(|e| ResolverError::InvalidInput(format!("{canonical_url}: {e}")))?;
             let resolved_platform = platform
                 .or_else(|| detect_platform(&parsed))
@@ -211,7 +212,7 @@ impl LinkResolver {
         platform: Platform,
         canonical_url: &str,
     ) -> Result<Option<ExtractedStream>, ResolverError> {
-        let parsed = Url::parse(canonical_url)
+        let parsed = validate_url_syntax(canonical_url)
             .map_err(|e| ResolverError::InvalidInput(format!("{canonical_url}: {e}")))?;
 
         let extractor = self
@@ -250,7 +251,7 @@ impl LinkResolver {
         canonical_url: &str,
         existing_id: Option<String>,
     ) -> Result<ResolvedMedia, ResolverError> {
-        let parsed = Url::parse(canonical_url)
+        let parsed = validate_url_syntax(canonical_url)
             .map_err(|e| ResolverError::InvalidInput(format!("{canonical_url}: {e}")))?;
         self.resolve_for_platform(platform, original_url, &parsed, existing_id)
             .await
