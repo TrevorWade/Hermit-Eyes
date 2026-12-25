@@ -489,7 +489,8 @@ impl CacheManager {
         }
 
         let response = self.send_with_safe_redirects(&stream.url, headers).await?;
-        let settings = db.get_settings()?;
+        let db_clone = db.clone();
+        let settings = run_cache_blocking(move || Ok(db_clone.get_settings()?)).await?;
         let cap_bytes = settings.offline_cache_cap_mb.saturating_mul(1024 * 1024);
         let max_video_bytes = cap_bytes.min(MAX_SINGLE_VIDEO_BYTES);
 
@@ -615,8 +616,16 @@ impl CacheManager {
 
         let dest_str = dest.to_string_lossy().to_string();
         let now = Utc::now().timestamp();
-        let updated = db.set_video_offline_cache(&video.id, &dest_str, bytes_downloaded, now)?;
-        let _ = self.enforce_cache_cap(db, Some(&video.id))?;
+        let db_clone = db.clone();
+        let cache_clone = self.clone();
+        let vid = video.id.clone();
+        let updated = run_cache_blocking(move || {
+            let updated =
+                db_clone.set_video_offline_cache(&vid, &dest_str, bytes_downloaded, now)?;
+            let _ = cache_clone.enforce_cache_cap(&db_clone, Some(&vid))?;
+            Ok(updated)
+        })
+        .await?;
 
         on_progress(CacheProgressEvent {
             video_id: video.id.clone(),
@@ -640,9 +649,14 @@ impl CacheManager {
     where
         F: Fn(CacheProgressEvent) + Send + Sync,
     {
-        let video = db
-            .get_video(video_id)?
-            .ok_or_else(|| CacheError::NotFound(video_id.to_string()))?;
+        let db_clone = db.clone();
+        let vid = video_id.to_string();
+        let video = run_cache_blocking(move || {
+            db_clone
+                .get_video(&vid)?
+                .ok_or_else(|| CacheError::NotFound(vid))
+        })
+        .await?;
 
         let dest = self.video_path_for_canonical(&video.canonical_url);
         let part = part_path_for(&dest);
@@ -650,21 +664,27 @@ impl CacheManager {
 
         if let Some(ref existing_path) = video.local_video_path {
             if is_nonempty_file_async(Path::new(existing_path)).await {
-                let now = Utc::now().timestamp();
-                let _ = db.touch_video_accessed(video_id, now);
                 let size = tokio::fs::metadata(existing_path)
                     .await
                     .ok()
                     .map(|m| m.len());
+                let now = Utc::now().timestamp();
+                let db_clone = db.clone();
+                let vid = video_id.to_string();
+                let refreshed = run_cache_blocking(move || {
+                    let _ = db_clone.touch_video_accessed(&vid, now);
+                    Ok(db_clone.get_video(&vid)?)
+                })
+                .await?
+                .unwrap_or(video);
                 on_progress(CacheProgressEvent {
-                    video_id: video.id.clone(),
+                    video_id: refreshed.id.clone(),
                     bytes_downloaded: size.unwrap_or(0),
                     total_bytes: size,
                     percent: Some(100.0),
                     status: "completed".to_string(),
                     error: None,
                 });
-                let refreshed = db.get_video(video_id)?.unwrap_or(video);
                 return Ok(video_record_to_resolved_media(
                     refreshed,
                     &self.proxy,
@@ -1169,6 +1189,19 @@ pub fn sha256_hex(input: &str) -> String {
         let _ = write!(out, "{byte:02x}");
     }
     out
+}
+
+async fn run_cache_blocking<T, F>(f: F) -> Result<T, CacheError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, CacheError> + Send + 'static,
+{
+    tokio::task::spawn_blocking(f).await.map_err(|err| {
+        tracing::error!(error = %err, "Blocking cache task failed");
+        CacheError::Io(std::io::Error::other(format!(
+            "blocking cache task failed: {err}"
+        )))
+    })?
 }
 
 fn part_path_for(dest: &Path) -> PathBuf {
