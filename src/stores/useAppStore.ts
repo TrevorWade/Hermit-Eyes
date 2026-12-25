@@ -16,6 +16,7 @@ import {
 } from "../types/media";
 
 export type AppView =
+  | "home"
   | "feed"
   | "library"
   | "collections"
@@ -229,6 +230,7 @@ interface AppState {
   sidebarCollapsed: boolean;
   quickAddOpen: boolean;
   collectionPickerVideoId: string | null;
+  librarySearchFocusToken: number;
   toasts: ToastMessage[];
   lastResolveError: ResolveErrorInfo | null;
 
@@ -268,6 +270,7 @@ interface AppState {
   setSidebarCollapsed: (collapsed: boolean) => void;
   setQuickAddOpen: (open: boolean) => void;
   setCollectionPickerVideoId: (videoId: string | null) => void;
+  requestLibrarySearchFocus: () => void;
 
   setSearchQuery: (query: string) => void;
   setPlatformFilter: (platform: Platform | null) => void;
@@ -367,11 +370,12 @@ export const useAppStore = create<AppState>((set, get) => {
   };
 
   return {
-  activeView: "feed",
+  activeView: "home",
   health: null,
   sidebarCollapsed: false,
   quickAddOpen: false,
   collectionPickerVideoId: null,
+  librarySearchFocusToken: 0,
   toasts: [],
   lastResolveError: null,
 
@@ -417,6 +421,10 @@ export const useAppStore = create<AppState>((set, get) => {
   setQuickAddOpen: (quickAddOpen) => set({ quickAddOpen }),
   setCollectionPickerVideoId: (collectionPickerVideoId) =>
     set({ collectionPickerVideoId }),
+  requestLibrarySearchFocus: () =>
+    set((state) => ({
+      librarySearchFocusToken: state.librarySearchFocusToken + 1,
+    })),
 
   setSearchQuery: (searchQuery) => set({ searchQuery }),
   setPlatformFilter: (platformFilter) => set({ platformFilter }),

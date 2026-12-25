@@ -26,7 +26,6 @@ const NAV_ITEMS: Array<{
 export function DesktopSidebar() {
   const activeView = useAppStore((s) => s.activeView);
   const setActiveView = useAppStore((s) => s.setActiveView);
-  const setActiveMedia = useAppStore((s) => s.setActiveMedia);
   const collapsed = useAppStore((s) => s.sidebarCollapsed);
   const setCollapsed = useAppStore((s) => s.setSidebarCollapsed);
   const setQuickAddOpen = useAppStore((s) => s.setQuickAddOpen);
@@ -37,6 +36,7 @@ export function DesktopSidebar() {
   const capBytes =
     cacheStats?.cache_cap_bytes ?? settings.offline_cache_cap_mb * 1024 * 1024;
   const pct = capBytes > 0 ? Math.min(100, (usedBytes / capBytes) * 100) : 0;
+  const isHomeActive = activeView === "home";
 
   return (
     <aside
@@ -51,10 +51,15 @@ export function DesktopSidebar() {
             type="button"
             onClick={() => {
               setQuickAddOpen(false);
-              setActiveMedia(null);
-              setActiveView("feed");
+              setActiveView("home");
             }}
-            className="truncate px-1 text-left text-xs font-semibold tracking-tight text-white transition hover:text-neon-blue"
+            aria-current={isHomeActive ? "page" : undefined}
+            aria-label="Watch Home"
+            className={`truncate rounded-lg px-2 py-1 text-left text-xs font-semibold tracking-tight transition ${
+              isHomeActive
+                ? "text-neon-blue"
+                : "text-white hover:text-neon-blue"
+            }`}
           >
             Watch Home
           </button>
@@ -62,6 +67,8 @@ export function DesktopSidebar() {
         <button
           type="button"
           onClick={() => setCollapsed(!collapsed)}
+          aria-label={collapsed ? "Expand sidebar" : "Collapse sidebar"}
+          aria-expanded={!collapsed}
           title={collapsed ? "Expand sidebar" : "Collapse sidebar"}
           className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-white/[0.08] bg-black text-slate-400 transition hover:border-white/25 hover:text-white ${
             collapsed ? "mx-auto" : ""
@@ -79,8 +86,9 @@ export function DesktopSidebar() {
         <button
           type="button"
           onClick={() => setQuickAddOpen(true)}
+          aria-label="Add video link"
           title="Paste a video link"
-          className="flex w-full items-center justify-center gap-2 rounded-xl bg-neon-blue px-3 py-2 text-xs font-semibold text-white transition hover:brightness-110"
+          className="flex w-full items-center justify-center gap-2 rounded-xl bg-cta-fill px-3 py-2 text-xs font-semibold text-white transition hover:bg-cta-hover"
         >
           <Plus className="h-4 w-4 shrink-0" />
           {!collapsed && <span>Add Link</span>}
@@ -95,6 +103,8 @@ export function DesktopSidebar() {
               key={id}
               type="button"
               onClick={() => setActiveView(id)}
+              aria-label={label}
+              aria-current={isActive ? "page" : undefined}
               title={label}
               className={`group flex w-full items-center gap-3 rounded-xl px-3 py-2 text-left text-xs font-medium transition ${
                 isActive
@@ -116,7 +126,13 @@ export function DesktopSidebar() {
       </nav>
 
       {!collapsed && (
-        <div className="m-3 space-y-2 rounded-xl border border-white/[0.08] bg-black p-3">
+        <button
+          type="button"
+          onClick={() => setActiveView("settings")}
+          aria-label="Open storage settings"
+          title="Manage offline cache and shortcuts"
+          className="m-3 space-y-2 rounded-xl border border-white/[0.08] bg-black p-3 text-left transition hover:border-white/20"
+        >
           <div className="flex items-center justify-between text-[11px]">
             <span className="text-slate-400">Offline Cache</span>
             <span className="font-mono tabular-nums text-slate-200">
@@ -129,15 +145,15 @@ export function DesktopSidebar() {
               style={{ width: `${pct}%` }}
             />
           </div>
-          <div className="flex items-center justify-between text-[10px] text-slate-500">
-            <span className="tabular-nums">
+          <div className="space-y-0.5 text-[10px] text-slate-400">
+            <div className="tabular-nums">
               {settings.offline_cache_cap_mb} MB cap
-            </span>
-            <span className="font-mono text-slate-400">
-              {settings.global_shortcut}
-            </span>
+            </div>
+            <div className="font-mono text-slate-400">
+              Quick Add: {settings.global_shortcut}
+            </div>
           </div>
-        </div>
+        </button>
       )}
     </aside>
   );

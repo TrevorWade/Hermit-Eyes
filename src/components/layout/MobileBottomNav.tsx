@@ -10,7 +10,6 @@ import { useAppStore, type AppView } from "../../stores/useAppStore";
 export function MobileBottomNav() {
   const activeView = useAppStore((s) => s.activeView);
   const setActiveView = useAppStore((s) => s.setActiveView);
-  const setActiveMedia = useAppStore((s) => s.setActiveMedia);
   const setQuickAddOpen = useAppStore((s) => s.setQuickAddOpen);
 
   const navItem = (
@@ -23,7 +22,8 @@ export function MobileBottomNav() {
       <button
         type="button"
         onClick={() => setActiveView(id)}
-        className={`flex min-w-0 flex-1 flex-col items-center justify-center gap-0.5 py-1.5 text-[10px] font-medium transition ${
+        aria-current={active ? "page" : undefined}
+        className={`flex min-h-[48px] min-w-0 flex-1 flex-col items-center justify-center gap-0.5 py-1.5 text-[11px] font-medium transition ${
           active ? "text-neon-blue" : "text-slate-400 hover:text-slate-200"
         }`}
       >
@@ -38,19 +38,15 @@ export function MobileBottomNav() {
       aria-label="Bottom navigation"
       className="safe-pb safe-px fixed inset-x-0 bottom-0 z-40 border-t border-white/[0.08] bg-black/92 backdrop-blur-lg md:hidden"
     >
-      <div className="mx-auto flex max-w-lg items-center justify-around px-2 py-1.5">
+      <div className="mx-auto flex max-w-lg items-center justify-around px-2 py-1">
         {navItem("collections", "Collections", FolderHeart)}
         {navItem("history", "History", History)}
 
         <button
           type="button"
-          onClick={() => {
-            setQuickAddOpen(false);
-            setActiveMedia(null);
-            setActiveView("feed");
-          }}
-          aria-label="Return to Watch Home"
-          className="mx-1 flex h-10 w-12 shrink-0 items-center justify-center rounded-xl bg-neon-blue text-white shadow-[0_0_18px_rgba(47,145,235,0.32)] transition active:scale-95"
+          onClick={() => setQuickAddOpen(true)}
+          aria-label="Add video link"
+          className="mx-1 flex h-11 w-12 shrink-0 items-center justify-center rounded-xl bg-cta-fill text-white shadow-[0_0_18px_rgba(47,145,235,0.32)] transition hover:bg-cta-hover active:scale-95"
         >
           <Plus className="h-5 w-5 stroke-[2.4]" />
         </button>

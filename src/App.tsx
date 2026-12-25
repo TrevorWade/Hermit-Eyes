@@ -10,6 +10,7 @@ import { AppBannerHeader } from "./components/layout/AppBannerHeader";
 import { DesktopSidebar } from "./components/layout/DesktopSidebar";
 import { MobileBottomNav } from "./components/layout/MobileBottomNav";
 import { LibraryView } from "./components/library/LibraryView";
+import { ClipboardHomeHero } from "./components/player/ClipboardHomeHero";
 import { VerticalFeedPlayer } from "./components/player/VerticalFeedPlayer";
 import { QuickAddModal } from "./components/quickadd/QuickAddModal";
 import { SettingsView } from "./components/settings/SettingsView";
@@ -19,11 +20,12 @@ import {
   normalizeComparableUrl,
   readClipboardTextSafe,
   useLinkIntake,
+  watchFromClipboard,
   type IntakeEvent,
   type IntakeSource,
 } from "./lib/intake";
 import { useAppStore } from "./stores/useAppStore";
-import type { CacheProgressEvent, Platform } from "./types/media";
+import type { CacheProgressEvent, Platform, VideoRecord } from "./types/media";
 
 const SOURCE_LABELS: Record<IntakeSource, string> = {
   android_share_cold: "Android Share",
@@ -54,6 +56,14 @@ function App() {
   const bootstrap = useAppStore((s) => s.bootstrap);
   const bootstrapError = useAppStore((s) => s.bootstrapError);
   const resolveAndPlay = useAppStore((s) => s.resolveAndPlay);
+  const resolvingUrl = useAppStore((s) => s.resolvingUrl);
+  const lastResolveError = useAppStore((s) => s.lastResolveError);
+  const clearResolveError = useAppStore((s) => s.clearResolveError);
+  const playFirstAvailable = useAppStore((s) => s.playFirstAvailable);
+  const playFromQueue = useAppStore((s) => s.playFromQueue);
+  const videos = useAppStore((s) => s.videos);
+  const watchHistory = useAppStore((s) => s.watchHistory);
+  const pushToast = useAppStore((s) => s.pushToast);
   const handleCacheProgressEvent = useAppStore(
     (s) => s.handleCacheProgressEvent
   );
@@ -110,10 +120,11 @@ function App() {
           return true;
         }
         setActiveMedia(null);
+        setActiveView("home");
         return true;
       }
-      if (activeView !== "feed") {
-        setActiveView("feed");
+      if (activeView !== "home") {
+        setActiveView("home");
         return true;
       }
       return false;
@@ -169,6 +180,64 @@ function App() {
   const handleQuickAddOpen = useCallback(() => {
     setQuickAddOpen(true);
   }, [setQuickAddOpen]);
+
+  const handleWatchFromClipboard = useCallback(async () => {
+    await watchFromClipboard({
+      resolvingUrl,
+      resolveAndPlay,
+      pushToast,
+      onFallbackManual: () => setQuickAddOpen(true),
+      errorMessage:
+        "Could not read clipboard automatically. Paste your link here.",
+    });
+  }, [resolvingUrl, resolveAndPlay, pushToast, setQuickAddOpen]);
+
+  const handlePlayOffer = useCallback(
+    (target: string) => {
+      setClipboardOffer(null);
+      setDismissedClipboardUrl(target);
+      void resolveAndPlay(target, "Clipboard");
+    },
+    [resolveAndPlay]
+  );
+
+  const handleDismissOffer = useCallback(() => {
+    setClipboardOffer((current) => {
+      if (current) {
+        setDismissedClipboardUrl(current.url);
+      }
+      return null;
+    });
+  }, []);
+
+  const recentVideos: VideoRecord[] = (() => {
+    const seen = new Set<string>();
+    const combined: VideoRecord[] = [];
+    for (const entry of watchHistory) {
+      if (!seen.has(entry.video.id)) {
+        seen.add(entry.video.id);
+        combined.push(entry.video);
+      }
+      if (combined.length >= 6) return combined;
+    }
+    for (const video of videos) {
+      if (!seen.has(video.id)) {
+        seen.add(video.id);
+        combined.push(video);
+      }
+      if (combined.length >= 6) return combined;
+    }
+    return combined;
+  })();
+
+  const handleOpenRecentVideo = useCallback(
+    (videoId: string) => {
+      const ids = recentVideos.map((v) => v.id);
+      const startIndex = Math.max(0, ids.indexOf(videoId));
+      void playFromQueue(ids, startIndex, "Recent Clips");
+    },
+    [recentVideos, playFromQueue]
+  );
 
   useLinkIntake(handleIncomingIntake, handleQuickAddOpen);
 
@@ -236,6 +305,18 @@ function App() {
       window.removeEventListener("focus", onFocus);
     };
   }, [isDesktop, settings.clipboard_auto_detect]);
+
+  // Clear stale clipboard offer when the user opens that same URL via another path.
+  useEffect(() => {
+    if (!clipboardOffer || !activeMedia) return;
+    const normalizedOffer = normalizeComparableUrl(clipboardOffer.url);
+    const matchesActive =
+      normalizeComparableUrl(activeMedia.original_url) === normalizedOffer ||
+      normalizeComparableUrl(activeMedia.canonical_url) === normalizedOffer;
+    if (matchesActive) {
+      setClipboardOffer(null);
+    }
+  }, [activeMedia, clipboardOffer]);
 
   return (
     <div className="flex min-h-screen w-full overflow-x-hidden bg-black text-slate-100">
@@ -315,7 +396,7 @@ function App() {
           </div>
         )}
 
-        {clipboardOffer && (
+        {clipboardOffer && activeView !== "home" && (
           <div className="mx-4 mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/[0.1] bg-surface-1 px-3.5 py-2 text-xs">
             <div className="flex min-w-0 items-center gap-2">
               <Bell className="h-3.5 w-3.5 shrink-0 text-neon-blue" />
@@ -328,22 +409,14 @@ function App() {
             <div className="flex shrink-0 items-center gap-1.5">
               <button
                 type="button"
-                onClick={() => {
-                  const target = clipboardOffer.url;
-                  setClipboardOffer(null);
-                  setDismissedClipboardUrl(target);
-                  void resolveAndPlay(target, "Clipboard");
-                }}
-                className="rounded-lg bg-neon-blue px-2.5 py-1 text-[11px] font-semibold text-white hover:brightness-110"
+                onClick={() => handlePlayOffer(clipboardOffer.url)}
+                className="rounded-lg bg-cta-fill px-2.5 py-1 text-[11px] font-semibold text-white transition hover:bg-cta-hover"
               >
                 Play Copied Link
               </button>
               <button
                 type="button"
-                onClick={() => {
-                  setDismissedClipboardUrl(clipboardOffer.url);
-                  setClipboardOffer(null);
-                }}
+                onClick={handleDismissOffer}
                 aria-label="Dismiss clipboard offer"
                 className="rounded-lg p-1 text-slate-400 hover:text-white"
               >
@@ -361,6 +434,29 @@ function App() {
             key={activeView}
             fallbackTitle="Unable to display this view"
           >
+            {activeView === "home" && (
+              <ClipboardHomeHero
+                resolvingUrl={resolvingUrl}
+                savedVideoCount={videos.length}
+                lastError={lastResolveError}
+                onWatchFromClipboard={() => void handleWatchFromClipboard()}
+                onOpenQuickAdd={() => setQuickAddOpen(true)}
+                onPlaySavedLibrary={() => void playFirstAvailable()}
+                onDismissError={clearResolveError}
+                onRetryLastError={(raw) => void resolveAndPlay(raw, "Retry")}
+                onOpenOfflineLibrary={() => {
+                  clearResolveError();
+                  setOfflineOnly(true);
+                  setActiveView("library");
+                  void refreshLibrary();
+                }}
+                clipboardOffer={clipboardOffer}
+                onPlayOffer={handlePlayOffer}
+                onDismissOffer={handleDismissOffer}
+                recentVideos={recentVideos}
+                onOpenVideo={handleOpenRecentVideo}
+              />
+            )}
             {activeView === "feed" && <VerticalFeedPlayer />}
             {activeView === "library" && <LibraryView />}
             {activeView === "collections" && <CollectionsView />}

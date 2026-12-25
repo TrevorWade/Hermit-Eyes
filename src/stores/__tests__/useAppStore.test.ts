@@ -125,11 +125,12 @@ function createDeferred<T>() {
 
 function resetStore() {
   useAppStore.setState({
-    activeView: "feed",
+    activeView: "home",
     health: null,
     sidebarCollapsed: false,
     quickAddOpen: false,
     collectionPickerVideoId: null,
+    librarySearchFocusToken: 0,
     toasts: [],
     lastResolveError: null,
     videos: [],
@@ -191,6 +192,15 @@ describe("useAppStore", () => {
 
   afterEach(() => {
     vi.useRealTimers();
+  });
+
+  it("defaults activeView to home and increments librarySearchFocusToken", () => {
+    expect(useAppStore.getInitialState().activeView).toBe("home");
+    expect(useAppStore.getState().librarySearchFocusToken).toBe(0);
+    useAppStore.getState().requestLibrarySearchFocus();
+    expect(useAppStore.getState().librarySearchFocusToken).toBe(1);
+    useAppStore.getState().requestLibrarySearchFocus();
+    expect(useAppStore.getState().librarySearchFocusToken).toBe(2);
   });
 
   it("ignores a slow refreshLibrary response that resolves after a newer refreshLibrary", async () => {

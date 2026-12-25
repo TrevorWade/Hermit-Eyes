@@ -50,9 +50,19 @@ export function LibraryView() {
   const refreshLibrary = useAppStore((s) => s.refreshLibrary);
   const playFromQueue = useAppStore((s) => s.playFromQueue);
   const setQuickAddOpen = useAppStore((s) => s.setQuickAddOpen);
+  const librarySearchFocusToken = useAppStore(
+    (s) => s.librarySearchFocusToken
+  );
 
   const [localSearch, setLocalSearch] = useState(searchQuery);
   const searchDebounceRef = useRef<number | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (librarySearchFocusToken > 0) {
+      searchInputRef.current?.focus();
+    }
+  }, [librarySearchFocusToken]);
 
   const cancelSearchDebounce = useCallback(() => {
     if (searchDebounceRef.current !== null) {
@@ -149,6 +159,7 @@ export function LibraryView() {
         <div className="relative flex min-w-[200px] flex-1 basis-full items-center lg:basis-60">
           <Search className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-slate-500" />
           <input
+            ref={searchInputRef}
             type="text"
             inputMode="search"
             aria-label="Search library"

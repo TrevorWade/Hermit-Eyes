@@ -5,12 +5,11 @@ import {
   useState,
   type MouseEvent,
 } from "react";
-import { ChevronDown, ListVideo, Loader2 } from "lucide-react";
+import { ChevronDown, Clapperboard, Home, ListVideo, Loader2, Play } from "lucide-react";
 import { formatApiError } from "../../lib/api";
 import { SPEED_OPTIONS } from "../../lib/constants";
-import { watchFromClipboard } from "../../lib/intake";
 import { useAppStore } from "../../stores/useAppStore";
-import { ClipboardHomeHero } from "./ClipboardHomeHero";
+import { ActionButton, EmptyState } from "../ui/primitives";
 import { DirectVideoStage } from "./DirectVideoStage";
 import { EmbedFallbackPlayer } from "./EmbedFallbackPlayer";
 import { useCaptions } from "./hooks/useCaptions";
@@ -45,14 +44,7 @@ export function VerticalFeedPlayer() {
   const playPrev = useAppStore((s) => s.playPrev);
   const playFromQueue = useAppStore((s) => s.playFromQueue);
   const playFirstAvailable = useAppStore((s) => s.playFirstAvailable);
-  const resolveAndPlay = useAppStore((s) => s.resolveAndPlay);
-  const resolvingUrl = useAppStore((s) => s.resolvingUrl);
-  const lastResolveError = useAppStore((s) => s.lastResolveError);
-  const clearResolveError = useAppStore((s) => s.clearResolveError);
-  const setOfflineOnly = useAppStore((s) => s.setOfflineOnly);
   const setActiveView = useAppStore((s) => s.setActiveView);
-  const refreshLibrary = useAppStore((s) => s.refreshLibrary);
-  const setQuickAddOpen = useAppStore((s) => s.setQuickAddOpen);
   const setCollectionPickerVideoId = useAppStore(
     (s) => s.setCollectionPickerVideoId
   );
@@ -299,17 +291,6 @@ export function VerticalFeedPlayer() {
     },
   });
 
-  const handleWatchFromClipboard = useCallback(async () => {
-    await watchFromClipboard({
-      resolvingUrl,
-      resolveAndPlay,
-      pushToast,
-      onFallbackManual: () => setQuickAddOpen(true),
-      errorMessage:
-        "Could not read clipboard automatically. Paste your link here.",
-    });
-  }, [resolvingUrl, pushToast, resolveAndPlay, setQuickAddOpen]);
-
   const handleVideoError = useCallback(() => {
     if (!media || viewMode !== "direct") return;
     if (media.playback_mode === "local_cache") {
@@ -355,22 +336,38 @@ export function VerticalFeedPlayer() {
     }
 
     return (
-      <ClipboardHomeHero
-        resolvingUrl={resolvingUrl}
-        savedVideoCount={savedVideoCount}
-        lastError={lastResolveError}
-        onWatchFromClipboard={() => void handleWatchFromClipboard()}
-        onOpenQuickAdd={() => setQuickAddOpen(true)}
-        onPlaySavedLibrary={() => void playFirstAvailable()}
-        onDismissError={clearResolveError}
-        onRetryLastError={(raw) => void resolveAndPlay(raw, "Retry")}
-        onOpenOfflineLibrary={() => {
-          clearResolveError();
-          setOfflineOnly(true);
-          setActiveView("library");
-          void refreshLibrary();
-        }}
-      />
+      <div className="flex flex-1 flex-col items-center justify-center p-5 pb-24 md:p-8">
+        <div className="w-full max-w-md">
+          <EmptyState
+            icon={<Clapperboard className="h-6 w-6 text-slate-400" />}
+            title="No active video in Feed"
+            description="Pick a clip from your saved library or return to Watch Home to paste a new link."
+            action={
+              <>
+                <ActionButton
+                  variant="primary"
+                  size="sm"
+                  onClick={() => void playFirstAvailable()}
+                >
+                  <Play className="h-3.5 w-3.5 fill-current" />
+                  <span>
+                    Play Saved Library
+                    {savedVideoCount > 0 ? ` (${savedVideoCount})` : ""}
+                  </span>
+                </ActionButton>
+                <ActionButton
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => setActiveView("home")}
+                >
+                  <Home className="h-3.5 w-3.5" />
+                  <span>Go to Watch Home</span>
+                </ActionButton>
+              </>
+            }
+          />
+        </div>
+      </div>
     );
   }
 
