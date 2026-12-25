@@ -20,47 +20,54 @@ pub fn init<R: Runtime, C: DeserializeOwned>(
     api: PluginApi<R, C>,
 ) -> crate::Result<ShareReceiver<R>> {
     #[cfg(target_os = "android")]
-    let handle = api.register_android_plugin("com.hermiteyes.sharereceiver", "ShareReceiverPlugin")?;
-    #[cfg(target_os = "ios")]
-    return Err(crate::Error::UnsupportedPlatform);
+    {
+        let handle =
+            api.register_android_plugin("com.hermiteyes.sharereceiver", "ShareReceiverPlugin")?;
 
-    let buffer = Arc::new(Mutex::new(ShareBuffer::new()));
-    let emitter = app.clone();
-    let listener_buffer = Arc::clone(&buffer);
-    let channel = Channel::new(move |body| {
-        if let InvokeResponseBody::Json(json) = body {
-            if let Ok(item) = serde_json::from_str::<SharedItem>(&json) {
-                let live_item = {
-                    let mut guard = listener_buffer
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    guard.push(item).err()
-                };
-                if let Some(live_item) = live_item {
-                    let _ = emitter.emit("share-receiver://received", live_item);
+        let buffer = Arc::new(Mutex::new(ShareBuffer::new()));
+        let emitter = app.clone();
+        let listener_buffer = Arc::clone(&buffer);
+        let channel = Channel::new(move |body| {
+            if let InvokeResponseBody::Json(json) = body {
+                if let Ok(item) = serde_json::from_str::<SharedItem>(&json) {
+                    let live_item = {
+                        let mut guard = listener_buffer
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        guard.push(item).err()
+                    };
+                    if let Some(live_item) = live_item {
+                        let _ = emitter.emit("share-receiver://received", live_item);
+                    }
                 }
             }
-        }
-        Ok(())
-    });
+            Ok(())
+        });
 
-    let listener_handle = handle.clone();
-    tauri::async_runtime::spawn(async move {
-        if let Err(err) = listener_handle
-            .run_mobile_plugin_async::<serde_json::Value>(
-                "registerListener",
-                RegisterListenerPayload {
-                    event: "share-receiver://received",
-                    handler: channel,
-                },
-            )
-            .await
-        {
-            eprintln!("[share-receiver] failed to register listener: {err}");
-        }
-    });
+        let listener_handle = handle.clone();
+        tauri::async_runtime::spawn(async move {
+            if let Err(err) = listener_handle
+                .run_mobile_plugin_async::<serde_json::Value>(
+                    "registerListener",
+                    RegisterListenerPayload {
+                        event: "share-receiver://received",
+                        handler: channel,
+                    },
+                )
+                .await
+            {
+                eprintln!("[share-receiver] failed to register listener: {err}");
+            }
+        });
 
-    Ok(ShareReceiver { handle, buffer })
+        Ok(ShareReceiver { handle, buffer })
+    }
+
+    #[cfg(target_os = "ios")]
+    {
+        let _ = (app, api);
+        Err(crate::Error::UnsupportedPlatform)
+    }
 }
 
 pub struct ShareReceiver<R: Runtime> {

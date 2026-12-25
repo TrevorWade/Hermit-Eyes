@@ -8,6 +8,11 @@ import {
 import type { CaptionTrackInfo, ResolvedMedia } from "../../types/media";
 import { PlayerControls } from "./PlayerControls";
 
+export function shouldMarkCompleted(pos: number, dur: number): boolean {
+  if (!Number.isFinite(dur) || dur <= 0) return false;
+  return dur > 3 ? pos >= dur - 1.5 : pos >= dur * 0.85;
+}
+
 export interface DirectVideoStageProps {
   media: ResolvedMedia;
   videoRef: RefObject<HTMLVideoElement | null>;
@@ -185,7 +190,7 @@ export function DirectVideoStage({
         }
       }
 
-      const nearEnd = dur > 1.5 ? pos >= dur - 1.5 : pos >= dur * 0.85;
+      const nearEnd = shouldMarkCompleted(pos, dur);
       if (nearEnd && !cycleCompletedRef.current) {
         cycleCompletedRef.current = true;
         lastSavedProgressAtRef.current = Date.now();

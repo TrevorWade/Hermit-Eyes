@@ -587,4 +587,116 @@ describe("useAppStore", () => {
         .__TAURI_INTERNALS__;
     }
   });
+
+  it("keeps resolvingUrl true when an older overlapping resolveAndPlay settles (resolve or reject)", async () => {
+    const firstResolve = createDeferred<ResolvedMedia>();
+    const secondResolve = createDeferred<ResolvedMedia>();
+
+    mockedApi.resolveAndSaveUrl
+      .mockReturnValueOnce(firstResolve.promise)
+      .mockReturnValueOnce(secondResolve.promise);
+
+    const p1 = useAppStore
+      .getState()
+      .resolveAndPlay("https://www.tiktok.com/@a/video/1");
+    const p2 = useAppStore
+      .getState()
+      .resolveAndPlay("https://www.tiktok.com/@a/video/2");
+
+    expect(useAppStore.getState().resolvingUrl).toBe(true);
+
+    // First stale resolve finishes while second is still in flight
+    firstResolve.resolve(makeMedia("1"));
+    await p1;
+    expect(useAppStore.getState().resolvingUrl).toBe(true);
+
+    // Second finishes and clears resolvingUrl
+    secondResolve.resolve(makeMedia("2"));
+    await p2;
+    expect(useAppStore.getState().resolvingUrl).toBe(false);
+    expect(useAppStore.getState().activeMedia?.id).toBe("2");
+
+    // Also verify stale reject does not clear resolvingUrl prematurely
+    const thirdReject = createDeferred<ResolvedMedia>();
+    const fourthResolve = createDeferred<ResolvedMedia>();
+
+    mockedApi.resolveAndSaveUrl
+      .mockReturnValueOnce(thirdReject.promise)
+      .mockReturnValueOnce(fourthResolve.promise);
+
+    const p3 = useAppStore
+      .getState()
+      .resolveAndPlay("https://www.tiktok.com/@a/video/3");
+    const p4 = useAppStore
+      .getState()
+      .resolveAndPlay("https://www.tiktok.com/@a/video/4");
+
+    thirdReject.reject(new Error("boom"));
+    await p3;
+    expect(useAppStore.getState().resolvingUrl).toBe(true);
+
+    fourthResolve.resolve(makeMedia("4"));
+    await p4;
+    expect(useAppStore.getState().resolvingUrl).toBe(false);
+    expect(useAppStore.getState().activeMedia?.id).toBe("4");
+  });
+
+  it("rolls back queueIndex to the last confirmed index on rapid double playNext/playPrev failure", async () => {
+    const step0 = createDeferred<ResolvedMedia>();
+    const step1 = createDeferred<ResolvedMedia>();
+    const step2 = createDeferred<ResolvedMedia>();
+
+    mockedApi.getPlaybackSession
+      .mockReturnValueOnce(step0.promise)
+      .mockReturnValueOnce(step1.promise)
+      .mockReturnValueOnce(step2.promise);
+
+    // Confirm queue starts at index 0
+    const initPlay = useAppStore
+      .getState()
+      .playFromQueue(["v0", "v1", "v2"], 0, "Feed");
+    step0.resolve(makeMedia("v0"));
+    await initPlay;
+    expect(useAppStore.getState().queueIndex).toBe(0);
+
+    // Rapid double playNext: 0 -> 1 -> 2, where 1 is stale and 2 fails
+    const n1 = useAppStore.getState().playNext();
+    const n2 = useAppStore.getState().playNext();
+    expect(useAppStore.getState().queueIndex).toBe(2);
+
+    step1.resolve(makeMedia("v1"));
+    await n1;
+    step2.reject(new Error("network error"));
+    await n2;
+
+    expect(useAppStore.getState().queueIndex).toBe(0);
+
+    // Confirm moving to index 2 succeeds, then rapid double playPrev: 2 -> 1 -> 0 fails
+    const go2 = createDeferred<ResolvedMedia>();
+    const p1d = createDeferred<ResolvedMedia>();
+    const p0d = createDeferred<ResolvedMedia>();
+
+    mockedApi.getPlaybackSession
+      .mockReturnValueOnce(go2.promise)
+      .mockReturnValueOnce(p1d.promise)
+      .mockReturnValueOnce(p0d.promise);
+
+    const play2 = useAppStore
+      .getState()
+      .playFromQueue(["v0", "v1", "v2"], 2, "Feed");
+    go2.resolve(makeMedia("v2"));
+    await play2;
+    expect(useAppStore.getState().queueIndex).toBe(2);
+
+    const prev1 = useAppStore.getState().playPrev();
+    const prev2 = useAppStore.getState().playPrev();
+    expect(useAppStore.getState().queueIndex).toBe(0);
+
+    p1d.resolve(makeMedia("v1"));
+    await prev1;
+    p0d.reject(new Error("network error"));
+    await prev2;
+
+    expect(useAppStore.getState().queueIndex).toBe(2);
+  });
 });

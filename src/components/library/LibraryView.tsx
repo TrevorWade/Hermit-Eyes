@@ -63,8 +63,11 @@ export function LibraryView() {
 
   const refreshLibraryNow = useCallback(() => {
     cancelSearchDebounce();
+    if (localSearch !== useAppStore.getState().searchQuery) {
+      setSearchQuery(localSearch);
+    }
     void refreshLibrary();
-  }, [cancelSearchDebounce, refreshLibrary]);
+  }, [cancelSearchDebounce, localSearch, setSearchQuery, refreshLibrary]);
 
   useEffect(() => {
     setLocalSearch(searchQuery);

@@ -26,9 +26,10 @@ export function useCaptions({
   const captionReqRef = useRef(0);
 
   const [captionTracks, setCaptionTracks] = useState<CaptionTrackInfo[]>([]);
-  const [selectedCaptionTrackId, setSelectedCaptionTrackId] = useState<
-    string | null
-  >(null);
+  const [selectedTrack, setSelectedTrack] = useState<{
+    videoId: string;
+    id: string;
+  } | null>(null);
   const [captionCues, setCaptionCues] = useState<CaptionCue[]>([]);
   const [captionsLoading, setCaptionsLoading] = useState(false);
   const [captionsCheckedForId, setCaptionsCheckedForId] = useState<
@@ -37,6 +38,10 @@ export function useCaptions({
 
   const mediaId = media?.id ?? null;
   const mediaCaptionTracks = media?.caption_tracks;
+  const selectedCaptionTrackId =
+    selectedTrack && mediaId && selectedTrack.videoId === mediaId
+      ? selectedTrack.id
+      : null;
 
   // Reset caption state cleanly when switching to a different video.
   useEffect(() => {
@@ -51,7 +56,7 @@ export function useCaptions({
     prevMediaIdRef.current = mediaId;
     captionReqRef.current += 1;
     setCaptionTracks(mediaCaptionTracks ?? []);
-    setSelectedCaptionTrackId(null);
+    setSelectedTrack(null);
     setCaptionCues([]);
     setCaptionsLoading(false);
     setCaptionsCheckedForId(null);
@@ -69,7 +74,9 @@ export function useCaptions({
         const res = await api.getVideoCaptions(videoId, trackId);
         if (reqId !== captionReqRef.current) return;
         setCaptionTracks(res.available_tracks);
-        setSelectedCaptionTrackId(res.track?.id ?? null);
+        setSelectedTrack(
+          res.track?.id ? { videoId, id: res.track.id } : null
+        );
         setCaptionCues(res.cues);
         setCaptionsCheckedForId(videoId);
         if (res.cues.length === 0 && notifyIfEmpty) {
@@ -143,7 +150,7 @@ export function useCaptions({
   const handleSelectCaptionTrack = useCallback(
     (trackId: string) => {
       if (!mediaId) return;
-      setSelectedCaptionTrackId(trackId);
+      setSelectedTrack({ videoId: mediaId, id: trackId });
       if (!captionsEnabled) {
         setCaptionsEnabled(true);
       }

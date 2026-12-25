@@ -217,7 +217,10 @@ function resolvedMediaToRecord(
 }
 
 let sessionRequestCounter = 0;
+let resolveRequestCounter = 0;
 let libraryRequestCounter = 0;
+let confirmedQueueIndex = 0;
+let queueNavInFlight = 0;
 const toastTimers = new Map<string, number>();
 
 interface AppState {
@@ -680,12 +683,14 @@ export const useAppStore = create<AppState>((set, get) => {
     }
 
     const reqId = ++sessionRequestCounter;
+    const resolveReqId = ++resolveRequestCounter;
     set({ resolvingUrl: true, lastResolveError: null });
     try {
       const media = await api.resolveAndSaveUrl(trimmed);
       if (reqId !== sessionRequestCounter) {
         set((state) => ({
-          resolvingUrl: false,
+          resolvingUrl:
+            resolveReqId === resolveRequestCounter ? false : state.resolvingUrl,
           videosById: {
             ...state.videosById,
             [media.id]: resolvedMediaToRecord(media, state.videosById[media.id]),
@@ -694,6 +699,7 @@ export const useAppStore = create<AppState>((set, get) => {
         return null;
       }
 
+      confirmedQueueIndex = 0;
       set((state) => ({
         resolvingUrl: false,
         quickAddOpen: false,
@@ -726,7 +732,9 @@ export const useAppStore = create<AppState>((set, get) => {
       return media;
     } catch (err) {
       if (reqId !== sessionRequestCounter) {
-        set({ resolvingUrl: false });
+        if (resolveReqId === resolveRequestCounter) {
+          set({ resolvingUrl: false });
+        }
         return null;
       }
       const classified = classifyResolveError(err);
@@ -764,7 +772,9 @@ export const useAppStore = create<AppState>((set, get) => {
       activeView: "feed",
     });
     const outcome = await fetchPlaybackSession(targetId);
-    if (outcome === "error") {
+    if (outcome === "ok") {
+      confirmedQueueIndex = boundedIndex;
+    } else if (outcome === "error") {
       set(prev);
     }
   },
@@ -776,24 +786,52 @@ export const useAppStore = create<AppState>((set, get) => {
       get().pushToast("Reached the end of the queue.", "info");
       return;
     }
-    const prevIndex = queueIndex;
+    if (queueNavInFlight === 0) {
+      confirmedQueueIndex = queueIndex;
+    }
+    queueNavInFlight += 1;
     const nextIdx = queueIndex + 1;
     set({ queueIndex: nextIdx });
-    const outcome = await fetchPlaybackSession(queueIds[nextIdx]);
-    if (outcome === "error") {
-      set({ queueIndex: prevIndex });
+    try {
+      const outcome = await fetchPlaybackSession(queueIds[nextIdx]);
+      if (outcome === "ok") {
+        confirmedQueueIndex = nextIdx;
+      } else if (outcome === "error") {
+        const len = get().queueIds.length;
+        if (len > 0) {
+          set({
+            queueIndex: Math.max(0, Math.min(confirmedQueueIndex, len - 1)),
+          });
+        }
+      }
+    } finally {
+      queueNavInFlight = Math.max(0, queueNavInFlight - 1);
     }
   },
 
   playPrev: async () => {
     const { queueIds, queueIndex } = get();
     if (queueIds.length === 0 || queueIndex <= 0) return;
-    const prevIndex = queueIndex;
+    if (queueNavInFlight === 0) {
+      confirmedQueueIndex = queueIndex;
+    }
+    queueNavInFlight += 1;
     const prevIdx = queueIndex - 1;
     set({ queueIndex: prevIdx });
-    const outcome = await fetchPlaybackSession(queueIds[prevIdx]);
-    if (outcome === "error") {
-      set({ queueIndex: prevIndex });
+    try {
+      const outcome = await fetchPlaybackSession(queueIds[prevIdx]);
+      if (outcome === "ok") {
+        confirmedQueueIndex = prevIdx;
+      } else if (outcome === "error") {
+        const len = get().queueIds.length;
+        if (len > 0) {
+          set({
+            queueIndex: Math.max(0, Math.min(confirmedQueueIndex, len - 1)),
+          });
+        }
+      }
+    } finally {
+      queueNavInFlight = Math.max(0, queueNavInFlight - 1);
     }
   },
 
@@ -994,6 +1032,10 @@ export const useAppStore = create<AppState>((set, get) => {
         const wasActive = state.activeMedia?.id === videoId;
         const nextIdx = Math.min(
           state.queueIndex,
+          Math.max(0, nextQueue.length - 1)
+        );
+        confirmedQueueIndex = Math.min(
+          confirmedQueueIndex,
           Math.max(0, nextQueue.length - 1)
         );
         const nextVideosById = { ...state.videosById };
