@@ -54,4 +54,52 @@ describe("SettingsView", () => {
     expect(btn512).toHaveClass("bg-surface-2");
     expect(btn1Gb).not.toHaveClass("bg-surface-2");
   });
+
+  it("hides desktop-only controls and shows Android Share Sheet card on android", () => {
+    useAppStore.setState({
+      health: {
+        app_name: "Hermit Eyes",
+        target_os: "android",
+        target_arch: "aarch64",
+        rust_version_note: "1.80",
+        fts5_enabled: true,
+      },
+    });
+
+    render(<SettingsView />);
+
+    expect(
+      screen.queryByRole("switch", { name: /Clipboard Auto-Detect/i })
+    ).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Global Hotkey")).not.toBeInTheDocument();
+    expect(screen.getByText("Android Share Sheet Intake")).toBeInTheDocument();
+  });
+
+  it("renders Clipboard Auto-Detect and Global Hotkey controls on windows", () => {
+    useAppStore.setState({
+      health: {
+        app_name: "Hermit Eyes",
+        target_os: "windows",
+        target_arch: "x86_64",
+        rust_version_note: "1.80",
+        fts5_enabled: true,
+      },
+    });
+
+    render(<SettingsView />);
+
+    expect(
+      screen.getByRole("switch", { name: /Clipboard Auto-Detect/i })
+    ).toBeInTheDocument();
+    expect(screen.getByLabelText("Global Hotkey")).toBeInTheDocument();
+  });
+
+  it("provides accessible labels for SegmentedControl groups", () => {
+    render(<SettingsView />);
+
+    expect(screen.getByRole("group", { name: "Cache Cap" })).toBeInTheDocument();
+    expect(
+      screen.getByRole("group", { name: "Default Playback Speed" })
+    ).toBeInTheDocument();
+  });
 });

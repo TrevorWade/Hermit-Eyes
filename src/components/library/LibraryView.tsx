@@ -36,6 +36,8 @@ const SORT_OPTIONS: Array<{ value: VideoSort; label: string }> = [
 export function LibraryView() {
   const videos = useAppStore((s) => s.videos);
   const libraryLoading = useAppStore((s) => s.libraryLoading);
+  const hasMoreVideos = useAppStore((s) => s.hasMoreVideos);
+  const loadMoreVideos = useAppStore((s) => s.loadMoreVideos);
   const searchQuery = useAppStore((s) => s.searchQuery);
   const setSearchQuery = useAppStore((s) => s.setSearchQuery);
   const platformFilter = useAppStore((s) => s.platformFilter);
@@ -123,8 +125,14 @@ export function LibraryView() {
     void refreshLibrary();
   };
 
+  const isOfflineEmpty =
+    offlineOnly &&
+    !searchQuery.trim() &&
+    !platformFilter &&
+    !activeCollectionId;
+
   return (
-    <div className="mx-auto w-full max-w-7xl min-w-0 space-y-4 p-4 pb-24 md:p-6 md:pb-8">
+    <div className="mx-auto w-full max-w-7xl min-w-0 space-y-4 p-4 pb-[calc(6rem+env(safe-area-inset-bottom,0px))] md:p-6 md:pb-8">
       {/* Compact Header Row */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex min-w-0 items-center gap-2.5">
@@ -161,7 +169,7 @@ export function LibraryView() {
       {/* Single Sleek Filter Strip */}
       <div className="flex flex-wrap items-center gap-2 rounded-2xl border border-white/[0.08] bg-surface-1 p-2">
         <div className="relative flex min-w-[200px] flex-1 basis-full items-center lg:basis-60">
-          <Search className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-slate-500" />
+          <Search className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-slate-400" />
           <input
             ref={searchInputRef}
             type="text"
@@ -170,7 +178,7 @@ export function LibraryView() {
             value={localSearch}
             onChange={(e) => setLocalSearch(e.target.value)}
             placeholder="Search titles, @handles, notes..."
-            className="h-8 w-full rounded-xl border border-white/[0.08] bg-black pl-8 pr-8 text-xs text-white placeholder-slate-500 outline-none transition-colors focus:border-neon-blue/60"
+            className="h-11 w-full rounded-xl border border-white/[0.08] bg-black pl-8 pr-11 text-xs text-white placeholder-slate-400/80 outline-none transition-colors focus:border-neon-blue/60 md:h-8 md:pr-8"
           />
           {libraryLoading && videos.length > 0 ? (
             <Loader2 className="absolute right-2.5 h-3.5 w-3.5 animate-spin text-neon-blue" />
@@ -185,7 +193,7 @@ export function LibraryView() {
                   setSearchQuery("");
                   void refreshLibrary();
                 }}
-                className="absolute right-2.5 text-slate-500 transition-colors hover:text-white"
+                className="absolute right-0 flex h-11 w-11 items-center justify-center text-slate-400 transition-colors hover:text-white md:right-2.5 md:h-auto md:w-auto"
               >
                 <X className="h-3.5 w-3.5" />
               </button>
@@ -205,7 +213,7 @@ export function LibraryView() {
                   setPlatformFilter(chip.value);
                   refreshLibraryNow();
                 }}
-                className={`h-8 rounded-xl border px-2.5 text-[11px] font-medium transition-colors ${
+                className={`min-h-[44px] rounded-xl border px-2.5 text-[11px] font-medium transition-colors md:min-h-0 md:h-8 ${
                   active
                     ? "border-neon-blue/50 bg-neon-blue/10 text-white"
                     : "border-white/[0.08] bg-black text-slate-400 hover:border-white/20 hover:text-slate-200"
@@ -224,7 +232,7 @@ export function LibraryView() {
                 refreshLibraryNow();
               }}
               title="Remove collection filter"
-              className="inline-flex h-8 items-center gap-1.5 rounded-xl border border-white/20 bg-surface-2 px-2.5 text-[11px] font-medium text-white transition-colors hover:border-white/35"
+              className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-white/20 bg-surface-2 px-2.5 text-[11px] font-medium text-white transition-colors hover:border-white/35 md:min-h-0 md:h-8"
             >
               <span
                 className="h-2 w-2 shrink-0 rounded-full"
@@ -246,7 +254,7 @@ export function LibraryView() {
               setOfflineOnly(!offlineOnly);
               refreshLibraryNow();
             }}
-            className={`inline-flex h-8 items-center gap-1.5 rounded-xl border px-2.5 text-[11px] font-medium transition-colors ${
+            className={`inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border px-2.5 text-[11px] font-medium transition-colors md:min-h-0 md:h-8 ${
               offlineOnly
                 ? "border-neon-blue/50 bg-neon-blue/10 text-neon-blue"
                 : "border-white/[0.08] bg-black text-slate-400 hover:border-white/20 hover:text-slate-200"
@@ -256,8 +264,8 @@ export function LibraryView() {
             <span>Offline Only</span>
           </button>
 
-          <label className="inline-flex h-8 items-center gap-1.5 rounded-xl border border-white/[0.08] bg-black px-2.5 text-[11px] text-slate-400 focus-within:border-neon-blue/60">
-            <ArrowUpDown className="h-3.5 w-3.5 shrink-0 text-slate-500" />
+          <label className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-white/[0.08] bg-black px-2.5 text-[11px] text-slate-400 focus-within:border-neon-blue/60 md:min-h-0 md:h-8">
+            <ArrowUpDown className="h-3.5 w-3.5 shrink-0 text-slate-400" />
             <select
               aria-label="Sort videos"
               value={sort}
@@ -289,10 +297,18 @@ export function LibraryView() {
         </div>
       ) : videos.length === 0 ? (
         <EmptyState
-          icon={<LibraryIcon className="h-6 w-6 text-slate-500" />}
-          title={hasFilters ? "No matching videos" : "Library is empty"}
+          icon={<LibraryIcon className="h-6 w-6 text-slate-400" />}
+          title={
+            isOfflineEmpty
+              ? "No videos saved offline yet"
+              : hasFilters
+              ? "No matching videos"
+              : "Library is empty"
+          }
           description={
-            hasFilters
+            isOfflineEmpty
+              ? "Save videos from your library or player bar to watch them offline."
+              : hasFilters
               ? "Try clearing filters or changing your search query."
               : "Add a supported video link to save it here."
           }
@@ -319,15 +335,34 @@ export function LibraryView() {
           }
         />
       ) : (
-        <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5">
-          {videos.map((video, idx) => (
-            <VideoCard
-              key={video.id}
-              video={video}
-              onPlay={() => void playFromQueue(queueIds, idx, queueLabel)}
-            />
-          ))}
-        </div>
+        <>
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5">
+            {videos.map((video, idx) => (
+              <VideoCard
+                key={video.id}
+                video={video}
+                onPlay={() => void playFromQueue(queueIds, idx, queueLabel)}
+              />
+            ))}
+          </div>
+
+          {hasMoreVideos && (
+            <div className="flex justify-center pt-2">
+              <ActionButton
+                variant="secondary"
+                size="sm"
+                disabled={libraryLoading}
+                onClick={() => void loadMoreVideos()}
+                className="min-h-[44px] px-5 md:min-h-0"
+              >
+                {libraryLoading && (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-neon-blue" />
+                )}
+                <span>{libraryLoading ? "Loading..." : "Load More"}</span>
+              </ActionButton>
+            </div>
+          )}
+        </>
       )}
     </div>
   );

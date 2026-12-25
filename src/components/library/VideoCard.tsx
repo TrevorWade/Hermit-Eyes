@@ -31,13 +31,11 @@ export function VideoCard({ video, onPlay }: VideoCardProps) {
   const showThumb = Boolean(thumbSrc && failedThumbSrc !== thumbSrc);
 
   const watchedRatio =
-    video.duration_secs && video.duration_secs > 0 && video.last_position_secs > 0
+    hasValidDuration(video.duration_secs) && video.last_position_secs > 0
       ? Math.min(
           100,
           Math.round((video.last_position_secs / video.duration_secs) * 100)
         )
-      : video.watch_count > 0
-      ? 100
       : 0;
 
   const displayTitle = formatDisplayTitle(video.title, video.author_handle);
@@ -60,7 +58,7 @@ export function VideoCard({ video, onPlay }: VideoCardProps) {
             onPlay();
           }
         }}
-        className="relative aspect-[9/16] w-full cursor-pointer overflow-hidden bg-black focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-neon-blue"
+        className="relative aspect-[9/16] w-full cursor-pointer overflow-hidden bg-black focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-neon-blue"
       >
         {showThumb && thumbSrc ? (
           <img
@@ -73,7 +71,7 @@ export function VideoCard({ video, onPlay }: VideoCardProps) {
         ) : (
           <div className="flex h-full w-full flex-col items-center justify-center gap-1.5 bg-surface-2 p-4 text-center text-slate-600">
             <Film className="h-5 w-5 opacity-50" />
-            <span className="font-mono text-[10px] uppercase tracking-wider text-slate-500">
+            <span className="font-mono text-[10px] uppercase tracking-wider text-slate-400">
               No preview
             </span>
           </div>
@@ -100,10 +98,18 @@ export function VideoCard({ video, onPlay }: VideoCardProps) {
 
         {/* Bottom Metadata Overlay */}
         <div className="absolute inset-x-2 bottom-2 flex items-center justify-between gap-1.5 text-[10px] text-slate-300">
-          <span className="truncate font-mono tabular-nums">
-            {video.watch_count > 0
-              ? `${video.watch_count}x played`
-              : formatRelativeTime(video.created_at)}
+          <span className="inline-flex min-w-0 items-center gap-1 truncate font-mono tabular-nums">
+            {video.watch_count > 0 && (
+              <span
+                className="h-1.5 w-1.5 shrink-0 rounded-full bg-neon-blue"
+                aria-hidden="true"
+              />
+            )}
+            <span className="truncate">
+              {video.watch_count > 0
+                ? `${video.watch_count}x played`
+                : formatRelativeTime(video.created_at)}
+            </span>
           </span>
           <div className="flex shrink-0 items-center gap-1">
             {hasNotes && (
@@ -145,7 +151,7 @@ export function VideoCard({ video, onPlay }: VideoCardProps) {
           >
             {displayTitle}
           </button>
-          <p className="truncate text-[11px] text-slate-500">{creatorLabel}</p>
+          <p className="truncate text-[11px] text-slate-400">{creatorLabel}</p>
         </div>
 
         <div className="flex items-center justify-between gap-1.5 border-t border-white/[0.06] pt-2">
@@ -162,7 +168,7 @@ export function VideoCard({ video, onPlay }: VideoCardProps) {
               onClick={() => setCollectionPickerVideoId(video.id)}
               title="Add to collection"
               aria-label="Manage collections"
-              className={`rounded-lg border p-1.5 transition-colors ${
+              className={`inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-lg border p-1.5 transition-colors md:min-h-0 md:min-w-0 ${
                 hasCollections
                   ? "border-neon-blue/35 bg-neon-blue/10 text-neon-blue hover:border-neon-blue/60"
                   : "border-white/[0.08] bg-surface-2 text-slate-400 hover:border-white/20 hover:text-white"

@@ -31,7 +31,7 @@ export function HistoryView() {
   );
 
   return (
-    <div className="mx-auto w-full max-w-5xl min-w-0 space-y-4 p-4 pb-24 md:p-6 md:pb-8">
+    <div className="mx-auto w-full max-w-5xl min-w-0 space-y-4 p-4 pb-[calc(6rem+env(safe-area-inset-bottom,0px))] md:p-6 md:pb-8">
       {/* Compact Header Row */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-2.5">
@@ -56,7 +56,7 @@ export function HistoryView() {
       {/* Chronological List or Empty State */}
       {visibleHistory.length === 0 ? (
         <EmptyState
-          icon={<History className="h-6 w-6 text-slate-500" />}
+          icon={<History className="h-6 w-6 text-slate-400" />}
           title="No watch history yet"
           description="Videos you play appear here for one-click resume."
         />
@@ -132,7 +132,7 @@ export function HistoryView() {
                   <p className="truncate text-xs font-medium text-slate-100 group-hover:text-white">
                     {displayTitle}
                   </p>
-                  <p className="truncate text-[11px] text-slate-500">
+                  <p className="truncate text-[11px] text-slate-400">
                     {creatorLabel}
                   </p>
                 </div>
@@ -142,7 +142,7 @@ export function HistoryView() {
                     {formatRelativeTime(entry.watched_at)}
                   </p>
                   {hasValidDuration(entry.video.duration_secs) && (
-                    <p className="mt-0.5 font-mono text-[10px] tabular-nums text-slate-500">
+                    <p className="mt-0.5 font-mono text-[10px] tabular-nums text-slate-400">
                       {formatTime(entry.video.duration_secs)}
                     </p>
                   )}

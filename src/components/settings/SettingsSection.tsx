@@ -60,7 +60,7 @@ export function SettingsRow({
       <div className="min-w-0">
         <p className="text-xs font-medium text-white">{label}</p>
         {description && (
-          <p className="mt-0.5 text-[11px] text-slate-500">{description}</p>
+          <p className="mt-0.5 text-[11px] text-slate-400">{description}</p>
         )}
       </div>
       <div className={wrap ? "min-w-0 max-w-full" : "shrink-0"}>{children}</div>

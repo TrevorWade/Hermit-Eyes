@@ -1,5 +1,5 @@
 import { type FormEvent, useEffect, useState } from "react";
-import { Cpu, HardDrive, Sliders, Trash2 } from "lucide-react";
+import { Cpu, HardDrive, Share2, Sliders, Trash2 } from "lucide-react";
 import { formatBytes } from "../../lib/format";
 import { SPEED_OPTIONS } from "../../lib/constants";
 import { useAppStore } from "../../stores/useAppStore";
@@ -80,14 +80,19 @@ export function SettingsView() {
     },
   ];
 
+  const isDesktop =
+    health != null &&
+    health.target_os !== "android" &&
+    health.target_os !== "ios";
+
   return (
-    <div className="mx-auto w-full max-w-3xl min-w-0 space-y-6 p-4 pb-24 md:p-6">
+    <div className="mx-auto w-full max-w-3xl min-w-0 space-y-6 p-4 pb-[calc(6rem+env(safe-area-inset-bottom,0px))] md:p-6 md:pb-8">
       <div className="flex items-center justify-between gap-3">
-        <h1 className="text-base font-semibold tracking-tight text-white">
+        <h1 className="text-base font-semibold tracking-tight text-white sm:text-lg">
           Settings
         </h1>
         {health?.app_name && (
-          <span className="font-mono text-[11px] text-slate-500">
+          <span className="font-mono text-[11px] text-slate-400">
             {health.app_name}
           </span>
         )}
@@ -120,7 +125,7 @@ export function SettingsView() {
         <div className="grid grid-cols-2 gap-px bg-white/[0.08] sm:grid-cols-4">
           {cacheSummaryCells.map((cell) => (
             <div key={cell.label} className="bg-surface-1 px-4 py-3">
-              <p className="text-[11px] text-slate-500">{cell.label}</p>
+              <p className="text-[11px] text-slate-400">{cell.label}</p>
               <p className="mt-0.5 font-mono text-sm font-semibold tabular-nums text-white">
                 {cell.value}
               </p>
@@ -130,6 +135,7 @@ export function SettingsView() {
 
         <SettingsRow label="Cache Cap" description="LRU eviction limit" wrap>
           <SegmentedControl
+            ariaLabel="Cache Cap"
             options={CACHE_CAP_OPTIONS}
             value={capMb}
             onChange={(nextCap) => {
@@ -175,18 +181,21 @@ export function SettingsView() {
           />
         </SettingsRow>
 
-        <SettingsRow label="Clipboard Auto-Detect on Focus">
-          <ToggleSwitch
-            checked={settings.clipboard_auto_detect}
-            label="Clipboard Auto-Detect on Focus"
-            onChange={(next) =>
-              void patchSettings({ clipboard_auto_detect: next })
-            }
-          />
-        </SettingsRow>
+        {isDesktop && (
+          <SettingsRow label="Clipboard Auto-Detect on Focus">
+            <ToggleSwitch
+              checked={settings.clipboard_auto_detect}
+              label="Clipboard Auto-Detect on Focus"
+              onChange={(next) =>
+                void patchSettings({ clipboard_auto_detect: next })
+              }
+            />
+          </SettingsRow>
+        )}
 
         <SettingsRow label="Default Playback Speed" wrap>
           <SegmentedControl
+            ariaLabel="Default Playback Speed"
             options={SPEED_SEGMENT_OPTIONS}
             value={selectedSpeed}
             onChange={(speed) =>
@@ -196,26 +205,47 @@ export function SettingsView() {
           />
         </SettingsRow>
 
-        <SettingsRow label="Global Hotkey" wrap>
-          <form onSubmit={handleSaveShortcut} className="flex items-center gap-2">
-            <input
-              type="text"
-              value={shortcutDraft}
-              onChange={(e) => setShortcutDraft(e.target.value)}
-              aria-label="Global Hotkey"
-              placeholder="Ctrl+Shift+H"
-              className="w-36 rounded-xl border border-white/[0.1] bg-black px-3 py-1.5 font-mono text-xs text-white placeholder-slate-600 outline-none transition focus:border-neon-blue/60"
-            />
-            <ActionButton
-              type="submit"
-              variant={shortcutDirty ? "primary" : "secondary"}
-              size="sm"
-              disabled={!shortcutDirty}
-            >
-              Save
-            </ActionButton>
-          </form>
-        </SettingsRow>
+        {isDesktop ? (
+          <SettingsRow label="Global Hotkey" wrap>
+            <form onSubmit={handleSaveShortcut} className="flex items-center gap-2">
+              <input
+                type="text"
+                value={shortcutDraft}
+                onChange={(e) => setShortcutDraft(e.target.value)}
+                aria-label="Global Hotkey"
+                placeholder="Ctrl+Shift+H"
+                className="h-11 w-36 rounded-xl border border-white/[0.1] bg-black px-3 py-1.5 font-mono text-xs text-white placeholder-slate-400/80 outline-none transition focus:border-neon-blue/60 md:h-auto"
+              />
+              <ActionButton
+                type="submit"
+                variant={shortcutDirty ? "primary" : "secondary"}
+                size="sm"
+                disabled={!shortcutDirty}
+                className="min-h-[44px] md:min-h-0"
+              >
+                Save
+              </ActionButton>
+            </form>
+          </SettingsRow>
+        ) : (
+          health != null && (
+            <div className="flex items-start gap-3 px-4 py-3.5">
+              <span className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-neon-blue/30 bg-neon-blue/10 text-neon-blue">
+                <Share2 className="h-4 w-4" />
+              </span>
+              <div className="min-w-0 space-y-0.5">
+                <p className="text-xs font-medium text-white">
+                  Android Share Sheet Intake
+                </p>
+                <p className="text-[11px] leading-relaxed text-slate-400">
+                  Desktop clipboard auto-detect and global hotkeys are replaced
+                  by the native Share Sheet. Share any supported link straight
+                  to Hermit Eyes to save and play.
+                </p>
+              </div>
+            </div>
+          )
+        )}
       </SettingsSection>
 
       <SettingsSection
