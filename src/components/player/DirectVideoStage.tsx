@@ -1,10 +1,12 @@
 import {
   useEffect,
   useRef,
+  useState,
   type MouseEvent,
   type MutableRefObject,
   type RefObject,
 } from "react";
+import { Loader2 } from "lucide-react";
 import type { CaptionTrackInfo, ResolvedMedia } from "../../types/media";
 import { PlayerControls } from "./PlayerControls";
 
@@ -125,11 +127,13 @@ export function DirectVideoStage({
   const lastSavedProgressAtRef = useRef(0);
   const cycleCompletedRef = useRef(false);
   const prevTimeRef = useRef(0);
+  const [isBuffering, setIsBuffering] = useState(false);
 
   useEffect(() => {
     cycleCompletedRef.current = false;
     prevTimeRef.current = 0;
     lastSavedProgressAtRef.current = 0;
+    setIsBuffering(false);
   }, [media.id, reloadNonce]);
 
   const directModeLabel =
@@ -229,7 +233,9 @@ export function DirectVideoStage({
     const endPos =
       typeof videoDur === "number" && Number.isFinite(videoDur) && videoDur > 0
         ? videoDur
-        : duration;
+        : Number.isFinite(duration) && duration > 0
+        ? duration
+        : 0;
     if (!cycleCompletedRef.current) {
       cycleCompletedRef.current = true;
       void onSaveProgress(media.id, endPos, true);
@@ -254,7 +260,7 @@ export function DirectVideoStage({
   };
 
   return (
-    <>
+    <div className="relative h-full w-full touch-pan-x">
       <video
         ref={videoRef}
         key={`${media.id}::${media.stream_proxy_url ?? ""}::${reloadNonce}`}
@@ -269,17 +275,40 @@ export function DirectVideoStage({
           onScheduleHide(1800);
         }}
         onPlaying={() => {
+          setIsBuffering(false);
           onSetIsPlaying(true);
           onScheduleHide(1800);
         }}
-        onPause={handlePause}
-        onEnded={handleEnded}
+        onWaiting={() => setIsBuffering(true)}
+        onStalled={() => setIsBuffering(true)}
+        onCanPlay={() => setIsBuffering(false)}
+        onPause={() => {
+          setIsBuffering(false);
+          handlePause();
+        }}
+        onEnded={() => {
+          setIsBuffering(false);
+          handleEnded();
+        }}
         onTimeUpdate={handleTimeUpdate}
         onLoadedMetadata={handleLoadedMetadata}
         onProgress={handleProgress}
-        onError={onVideoError}
+        onError={() => {
+          setIsBuffering(false);
+          onVideoError();
+        }}
         className="h-full w-full cursor-pointer bg-black object-contain"
       />
+
+      {isBuffering && !isRecovering && !sessionLoading && (
+        <div
+          role="status"
+          aria-label="Buffering video"
+          className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center bg-black/35 backdrop-blur-[1px]"
+        >
+          <Loader2 className="h-8 w-8 animate-spin text-neon-blue" />
+        </div>
+      )}
 
       <PlayerControls
         platform={media.platform}
@@ -319,6 +348,6 @@ export function DirectVideoStage({
         onRetryDirect={onRetryDirect}
         onSwitchToEmbed={onSwitchToEmbed}
       />
-    </>
+    </div>
   );
 }

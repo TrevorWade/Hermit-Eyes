@@ -51,8 +51,8 @@ export function OfflineProgressButton({
   const dashOffset = circumference - (pct / 100) * circumference;
 
   const sizeClasses = compact
-    ? "rounded-lg px-2 py-1 text-[10px]"
-    : "rounded-xl px-3 py-1.5 text-xs font-medium";
+    ? "min-h-[44px] rounded-lg px-2 py-1 text-[10px] md:min-h-0"
+    : "min-h-[44px] rounded-xl px-3 py-1.5 text-xs font-medium md:min-h-0";
 
   if (isDownloading) {
     return (

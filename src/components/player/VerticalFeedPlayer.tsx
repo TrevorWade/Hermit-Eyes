@@ -326,7 +326,7 @@ export function VerticalFeedPlayer() {
   if (!media) {
     if (sessionLoading) {
       return (
-        <div className="flex flex-1 flex-col items-center justify-center gap-2 p-6 pb-24">
+        <div className="flex flex-1 flex-col items-center justify-center gap-2 p-6 pb-[calc(6rem+env(safe-area-inset-bottom,0px))] md:pb-8">
           <Loader2 className="h-6 w-6 animate-spin text-neon-blue" />
           <p className="text-xs font-medium text-slate-400">
             Opening video session...
@@ -336,7 +336,7 @@ export function VerticalFeedPlayer() {
     }
 
     return (
-      <div className="flex flex-1 flex-col items-center justify-center p-5 pb-24 md:p-8">
+      <div className="flex flex-1 flex-col items-center justify-center p-5 pb-[calc(6rem+env(safe-area-inset-bottom,0px))] md:p-8">
         <div className="w-full max-w-md">
           <EmptyState
             icon={<Clapperboard className="h-6 w-6 text-slate-400" />}
@@ -379,7 +379,7 @@ export function VerticalFeedPlayer() {
   const isEmbedMode = viewMode === "embed" || !media.stream_proxy_url;
 
   return (
-    <div className="mx-auto grid w-full max-w-6xl min-w-0 grid-cols-1 gap-5 p-3 pb-24 md:p-6 lg:grid-cols-[minmax(0,1fr)_350px]">
+    <div className="mx-auto grid w-full max-w-6xl min-w-0 grid-cols-1 gap-5 p-3 pb-[calc(6rem+env(safe-area-inset-bottom,0px))] md:p-6 md:pb-8 lg:grid-cols-[minmax(0,1fr)_350px]">
       <h1 className="sr-only">{media.title}</h1>
       <div className="flex min-w-0 flex-col items-center gap-3">
         <div
@@ -492,6 +492,8 @@ export function VerticalFeedPlayer() {
 
         <button
           type="button"
+          aria-expanded={showMobileDrawer}
+          aria-controls="player-drawer"
           onClick={() => setShowMobileDrawer((open) => !open)}
           className="flex w-full max-w-[400px] items-center justify-between rounded-2xl border border-white/[0.08] bg-surface-1 px-4 py-2.5 text-xs font-medium text-slate-200 transition hover:border-white/20 lg:hidden"
         >

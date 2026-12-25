@@ -1,3 +1,4 @@
+import { useEffect, useRef } from "react";
 import {
   Captions,
   Check,
@@ -101,6 +102,14 @@ export function PlayerControls({
   const showOverlay = controlsVisible && !isRecovering && !sessionLoading;
 
   const captionsActive = captionsEnabled && !captionsUnavailable;
+  const menuTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const menuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (menuOpen) {
+      menuRef.current?.querySelector<HTMLButtonElement>('[role="menuitem"]')?.focus();
+    }
+  }, [menuOpen]);
 
   return (
     <>
@@ -110,7 +119,7 @@ export function PlayerControls({
             showOverlay ? "bottom-24" : "bottom-4"
           }`}
         >
-          <p className="max-w-[92%] whitespace-pre-line rounded-lg bg-black/80 px-3 py-1.5 text-center text-[13px] font-medium leading-snug text-white shadow-lg backdrop-blur-sm sm:text-sm">
+          <p className="max-w-[92%] whitespace-pre-line rounded-lg bg-black/80 px-3 py-1.5 text-center text-sm font-medium leading-snug text-white shadow-lg backdrop-blur-sm">
             {activeCaptionText}
           </p>
         </div>
@@ -134,24 +143,42 @@ export function PlayerControls({
           )}
         </div>
 
-        <div className="relative shrink-0">
+        <div
+          className="relative shrink-0"
+          onKeyDown={(e) => {
+            if (menuOpen && e.key === "Escape") {
+              e.preventDefault();
+              e.stopPropagation();
+              onCloseMenu();
+              menuTriggerRef.current?.focus();
+            }
+          }}
+        >
           <button
+            ref={menuTriggerRef}
             type="button"
             onClick={() => {
               onUserActivity();
               onToggleMenu();
             }}
             aria-label="Player options"
+            aria-haspopup="menu"
             aria-expanded={menuOpen}
-            className="flex h-8 w-8 items-center justify-center rounded-full border border-white/15 bg-black/65 text-slate-200 backdrop-blur-md transition hover:border-white/30 hover:text-white"
+            className="flex h-11 w-11 items-center justify-center rounded-full border border-white/15 bg-black/65 text-slate-200 backdrop-blur-md transition hover:border-white/30 hover:text-white md:h-8 md:w-8"
           >
             <MoreHorizontal className="h-4 w-4" />
           </button>
 
           {menuOpen && (
-            <div className="absolute right-0 top-10 z-30 w-56 overflow-hidden rounded-xl border border-white/[0.12] bg-surface-1/95 p-1.5 text-xs shadow-2xl backdrop-blur-md">
+            <div
+              ref={menuRef}
+              role="menu"
+              aria-label="Player options menu"
+              className="absolute right-0 top-12 z-30 w-56 overflow-hidden rounded-xl border border-white/[0.12] bg-surface-1/95 p-1.5 text-xs shadow-2xl backdrop-blur-md md:top-10"
+            >
               <button
                 type="button"
+                role="menuitem"
                 onClick={() => {
                   onCloseMenu();
                   onRetryDirect();
@@ -169,6 +196,7 @@ export function PlayerControls({
 
               <button
                 type="button"
+                role="menuitem"
                 onClick={() => {
                   onCloseMenu();
                   onSwitchToEmbed();
@@ -191,6 +219,7 @@ export function PlayerControls({
                         <button
                           key={track.id}
                           type="button"
+                          role="menuitem"
                           onClick={() => {
                             onSelectCaptionTrack(track.id);
                             onCloseMenu();
@@ -207,6 +236,12 @@ export function PlayerControls({
                       );
                     })}
                   </div>
+                </div>
+              )}
+
+              {captionsUnavailable && (
+                <div className="mt-1 border-t border-white/[0.08] px-2.5 py-1.5 text-[11px] text-slate-400">
+                  Captions unavailable for this clip
                 </div>
               )}
 
@@ -253,7 +288,7 @@ export function PlayerControls({
         }`}
       >
         <div className="relative flex items-center">
-          <div className="pointer-events-none absolute inset-x-0 h-1 overflow-hidden rounded-full bg-white/15">
+          <div className="pointer-events-none absolute inset-x-0 h-[3px] overflow-hidden rounded-full bg-white/15">
             <div
               className="h-full bg-white/30 transition-all"
               style={{ width: `${bufferedPct}%` }}
@@ -277,7 +312,7 @@ export function PlayerControls({
               onSeek(Number(e.target.value));
             }}
             aria-label="Seek video"
-            className="hermit-range relative z-10 h-5 w-full cursor-pointer"
+            className="hermit-range relative z-10 h-11 w-full cursor-pointer"
           />
         </div>
 
@@ -290,7 +325,7 @@ export function PlayerControls({
                 onTogglePlayPause();
               }}
               aria-label={isPlaying ? "Pause" : "Play"}
-              className="flex h-8 w-8 items-center justify-center rounded-lg bg-white/10 text-white transition hover:bg-white/20"
+              className="flex h-11 w-11 items-center justify-center rounded-lg bg-white/10 text-white transition hover:bg-white/20 md:h-8 md:w-8"
             >
               {isPlaying ? (
                 <Pause className="h-4 w-4" />
@@ -319,11 +354,11 @@ export function PlayerControls({
                   ? "Turn off closed captions (C)"
                   : "Turn on closed captions (C)"
               }
-              className={`flex h-8 w-8 items-center justify-center rounded-lg border transition ${
+              className={`flex h-11 w-11 items-center justify-center rounded-lg border transition md:h-8 md:w-8 ${
                 captionsActive
                   ? "border-neon-blue/50 bg-neon-blue/20 text-neon-blue"
                   : captionsUnavailable
-                  ? "border-white/[0.08] bg-black/55 text-slate-500 hover:border-white/20 hover:text-slate-300"
+                  ? "border-white/[0.08] bg-black/55 text-slate-400 hover:border-white/20 hover:text-slate-200"
                   : "border-white/[0.12] bg-black/70 text-slate-200 hover:border-white/25 hover:text-white"
               }`}
             >
@@ -348,7 +383,7 @@ export function PlayerControls({
                   ? "Auto-advance queue enabled"
                   : "Single video loop enabled"
               }
-              className={`inline-flex h-8 w-8 items-center justify-center gap-1 rounded-lg border text-[10px] font-medium transition sm:w-auto sm:px-2 ${
+              className={`inline-flex h-11 w-11 items-center justify-center gap-1 rounded-lg border text-[10px] font-medium transition md:h-8 md:w-auto md:px-2 ${
                 isLoopMode
                   ? "border-white/[0.12] bg-black/70 text-slate-200 hover:border-white/25"
                   : "border-neon-blue/40 bg-neon-blue/15 text-neon-blue"
@@ -356,13 +391,13 @@ export function PlayerControls({
             >
               {isLoopMode ? (
                 <>
-                  <Repeat className="h-3.5 w-3.5 sm:h-3 sm:w-3" />
-                  <span className="hidden sm:inline">Loop</span>
+                  <Repeat className="h-3.5 w-3.5 md:h-3 md:w-3" />
+                  <span className="hidden md:inline">Loop</span>
                 </>
               ) : (
                 <>
-                  <SkipForward className="h-3.5 w-3.5 sm:h-3 sm:w-3" />
-                  <span className="hidden sm:inline">Auto</span>
+                  <SkipForward className="h-3.5 w-3.5 md:h-3 md:w-3" />
+                  <span className="hidden md:inline">Auto</span>
                 </>
               )}
             </button>
@@ -374,7 +409,7 @@ export function PlayerControls({
                 onCycleSpeed();
               }}
               title="Cycle playback speed"
-              className="inline-flex h-8 items-center rounded-lg border border-white/[0.12] bg-black/70 px-2 font-mono text-[11px] tabular-nums text-slate-200 transition hover:border-white/25 hover:text-white"
+              className="inline-flex h-11 min-w-[44px] items-center justify-center rounded-lg border border-white/[0.12] bg-black/70 px-2 font-mono text-[11px] tabular-nums text-slate-200 transition hover:border-white/25 hover:text-white md:h-8 md:min-w-0"
             >
               {playbackSpeed}x
             </button>
@@ -386,7 +421,7 @@ export function PlayerControls({
                 onToggleMute();
               }}
               aria-label={muted ? "Unmute" : "Mute"}
-              className="flex h-8 w-8 items-center justify-center rounded-lg bg-white/10 text-slate-200 transition hover:bg-white/20"
+              className="flex h-11 w-11 items-center justify-center rounded-lg bg-white/10 text-slate-200 transition hover:bg-white/20 md:h-8 md:w-8"
             >
               {muted ? (
                 <VolumeX className="h-4 w-4 text-rose-300" />
@@ -413,6 +448,12 @@ export function PlayerControls({
             />
           </div>
         </div>
+
+        {captionsUnavailable && (
+          <p className="text-[11px] text-slate-400">
+            Captions unavailable for this clip
+          </p>
+        )}
       </div>
     </>
   );

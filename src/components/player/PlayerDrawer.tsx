@@ -67,6 +67,7 @@ export function PlayerDrawer({
 
   return (
     <aside
+      id="player-drawer"
       aria-label="Video details and queue"
       className={`min-w-0 space-y-3 ${
         openOnMobile ? "block" : "hidden lg:block"
@@ -121,8 +122,8 @@ export function PlayerDrawer({
             <span className="flex items-center gap-1.5 font-medium text-slate-300">
               <StickyNote className="h-3.5 w-3.5 text-slate-400" />
               <span>Notes</span>
-              <span className="font-mono text-[10px] text-slate-500">
-                FTS5
+              <span className="font-mono text-[10px] text-slate-400">
+                searchable library
               </span>
             </span>
             <ActionButton
@@ -139,22 +140,29 @@ export function PlayerDrawer({
             </ActionButton>
           </div>
 
+          <label htmlFor="player-notes" className="sr-only">
+            Personal notes
+          </label>
           <textarea
+            id="player-notes"
+            aria-label="Personal notes"
             rows={2}
             value={notesDraft}
             onChange={(e) => setNotesDraft(e.target.value)}
-            placeholder="Add keywords, timestamps, or notes for instant FTS5 search..."
-            className="w-full resize-none rounded-xl border border-white/[0.08] bg-black px-3 py-2 text-xs text-white placeholder-slate-500 outline-none transition focus:border-neon-blue/60"
+            placeholder="Add keywords, timestamps, or notes for your searchable library..."
+            className="w-full resize-none rounded-xl border border-white/[0.08] bg-black px-3 py-2 text-xs text-white placeholder-slate-400 outline-none transition focus:border-neon-blue/60"
           />
         </div>
 
-        <div className="hidden border-t border-white/[0.08] pt-2.5 font-mono text-[10px] text-slate-500 lg:block">
-          Space play/pause, J/K next/prev, Left/Right seek 5s, M mute
+        <div className="hidden border-t border-white/[0.08] pt-2.5 font-mono text-[10px] text-slate-400 lg:block">
+          Space play/pause, J/K or ↑/↓ next/prev, Left/Right seek 5s, M mute, C captions
         </div>
 
         <div className="border-t border-white/[0.08] pt-2.5">
           <button
             type="button"
+            aria-expanded={showDiagnostics}
+            aria-controls="player-diagnostics"
             onClick={() => setShowDiagnostics((open) => !open)}
             className="flex w-full items-center justify-between text-[11px] font-medium text-slate-400 transition hover:text-slate-200"
           >
@@ -167,18 +175,21 @@ export function PlayerDrawer({
           </button>
 
           {showDiagnostics && (
-            <div className="mt-2 space-y-1 rounded-xl border border-white/[0.08] bg-black p-2.5 font-mono text-[10px] text-slate-400">
+            <div
+              id="player-diagnostics"
+              className="mt-2 space-y-1 rounded-xl border border-white/[0.08] bg-black p-2.5 font-mono text-[10px] text-slate-400"
+            >
               <p className="break-all">
-                <span className="text-slate-500">Canonical:</span>{" "}
+                <span className="text-slate-400">Canonical:</span>{" "}
                 {media.canonical_url}
               </p>
               <p>
-                <span className="text-slate-500">Mode:</span>{" "}
+                <span className="text-slate-400">Mode:</span>{" "}
                 {media.playback_mode}
               </p>
               {media.diagnostics.http_status != null && (
                 <p>
-                  <span className="text-slate-500">HTTP:</span>{" "}
+                  <span className="text-slate-400">HTTP:</span>{" "}
                   {media.diagnostics.http_status}
                 </p>
               )}
@@ -204,7 +215,7 @@ export function PlayerDrawer({
         </div>
 
         {queuedVideos.length === 0 ? (
-          <p className="rounded-xl border border-white/[0.08] bg-surface-2 px-3 py-4 text-center text-xs text-slate-500">
+          <p className="rounded-xl border border-white/[0.08] bg-surface-2 px-3 py-4 text-center text-xs text-slate-400">
             Add videos or open a collection to build a feed queue.
           </p>
         ) : (

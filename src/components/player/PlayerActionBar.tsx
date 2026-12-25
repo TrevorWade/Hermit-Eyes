@@ -63,7 +63,7 @@ export function PlayerActionBar({
           disabled={!canPrev}
           title="Previous video (K or Up Arrow)"
           aria-label="Previous video"
-          className="rounded-lg border border-white/[0.08] bg-surface-2 p-1.5 text-slate-200 transition hover:border-white/25 hover:text-white disabled:opacity-35"
+          className="flex h-11 w-11 items-center justify-center rounded-lg border border-white/[0.08] bg-surface-2 text-slate-200 transition hover:border-white/25 hover:text-white disabled:opacity-35 md:h-8 md:w-8"
         >
           <ChevronUp className="h-4 w-4" />
         </button>
@@ -73,7 +73,7 @@ export function PlayerActionBar({
           disabled={!canNext}
           title="Next video (J or Down Arrow)"
           aria-label="Next video"
-          className="rounded-lg border border-white/[0.08] bg-surface-2 p-1.5 text-slate-200 transition hover:border-white/25 hover:text-white disabled:opacity-35"
+          className="flex h-11 w-11 items-center justify-center rounded-lg border border-white/[0.08] bg-surface-2 text-slate-200 transition hover:border-white/25 hover:text-white disabled:opacity-35 md:h-8 md:w-8"
         >
           <ChevronDown className="h-4 w-4" />
         </button>
