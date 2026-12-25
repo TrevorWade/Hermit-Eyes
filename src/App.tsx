@@ -102,6 +102,9 @@ function App() {
         return true;
       }
       if (activeView === "feed" && activeMedia) {
+        if (window.__hermitClosePlayerOverlay?.()) {
+          return true;
+        }
         setActiveMedia(null);
         return true;
       }

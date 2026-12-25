@@ -1,4 +1,5 @@
 import { Check, Download, HardDrive } from "lucide-react";
+import { useAppStore } from "../../stores/useAppStore";
 import type { CacheProgressEvent } from "../../types/media";
 
 interface OfflineProgressButtonProps {
@@ -6,6 +7,30 @@ interface OfflineProgressButtonProps {
   progress?: CacheProgressEvent;
   onClick: () => void;
   compact?: boolean;
+}
+
+export interface ConnectedOfflineProgressButtonProps {
+  videoId: string;
+  isCached: boolean;
+  onClick: () => void;
+  compact?: boolean;
+}
+
+export function ConnectedOfflineProgressButton({
+  videoId,
+  isCached,
+  onClick,
+  compact = false,
+}: ConnectedOfflineProgressButtonProps) {
+  const progress = useAppStore((s) => s.downloadProgress[videoId]);
+  return (
+    <OfflineProgressButton
+      isCached={isCached}
+      progress={progress}
+      onClick={onClick}
+      compact={compact}
+    />
+  );
 }
 
 export function OfflineProgressButton({

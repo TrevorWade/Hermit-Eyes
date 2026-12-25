@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ArrowUpDown,
   HardDrive,
@@ -52,20 +52,35 @@ export function LibraryView() {
   const setQuickAddOpen = useAppStore((s) => s.setQuickAddOpen);
 
   const [localSearch, setLocalSearch] = useState(searchQuery);
+  const searchDebounceRef = useRef<number | null>(null);
+
+  const cancelSearchDebounce = useCallback(() => {
+    if (searchDebounceRef.current !== null) {
+      window.clearTimeout(searchDebounceRef.current);
+      searchDebounceRef.current = null;
+    }
+  }, []);
+
+  const refreshLibraryNow = useCallback(() => {
+    cancelSearchDebounce();
+    void refreshLibrary();
+  }, [cancelSearchDebounce, refreshLibrary]);
 
   useEffect(() => {
     setLocalSearch(searchQuery);
   }, [searchQuery]);
 
   useEffect(() => {
-    const timer = window.setTimeout(() => {
+    cancelSearchDebounce();
+    searchDebounceRef.current = window.setTimeout(() => {
+      searchDebounceRef.current = null;
       if (localSearch !== useAppStore.getState().searchQuery) {
         setSearchQuery(localSearch);
         void refreshLibrary();
       }
     }, 150);
-    return () => window.clearTimeout(timer);
-  }, [localSearch, setSearchQuery, refreshLibrary]);
+    return cancelSearchDebounce;
+  }, [localSearch, setSearchQuery, refreshLibrary, cancelSearchDebounce]);
 
   const activeCollection = collections.find((c) => c.id === activeCollectionId);
   const hasFilters = Boolean(
@@ -82,6 +97,7 @@ export function LibraryView() {
     : "Library Feed";
 
   const resetFilters = () => {
+    cancelSearchDebounce();
     setLocalSearch("");
     setSearchQuery("");
     setPlatformFilter(null);
@@ -146,6 +162,7 @@ export function LibraryView() {
                 type="button"
                 aria-label="Clear search"
                 onClick={() => {
+                  cancelSearchDebounce();
                   setLocalSearch("");
                   setSearchQuery("");
                   void refreshLibrary();
@@ -168,7 +185,7 @@ export function LibraryView() {
                 aria-pressed={active}
                 onClick={() => {
                   setPlatformFilter(chip.value);
-                  void refreshLibrary();
+                  refreshLibraryNow();
                 }}
                 className={`h-8 rounded-xl border px-2.5 text-[11px] font-medium transition-colors ${
                   active
@@ -186,7 +203,7 @@ export function LibraryView() {
               type="button"
               onClick={() => {
                 setActiveCollectionId(null);
-                void refreshLibrary();
+                refreshLibraryNow();
               }}
               title="Remove collection filter"
               className="inline-flex h-8 items-center gap-1.5 rounded-xl border border-white/20 bg-surface-2 px-2.5 text-[11px] font-medium text-white transition-colors hover:border-white/35"
@@ -209,7 +226,7 @@ export function LibraryView() {
             aria-pressed={offlineOnly}
             onClick={() => {
               setOfflineOnly(!offlineOnly);
-              void refreshLibrary();
+              refreshLibraryNow();
             }}
             className={`inline-flex h-8 items-center gap-1.5 rounded-xl border px-2.5 text-[11px] font-medium transition-colors ${
               offlineOnly
@@ -228,7 +245,7 @@ export function LibraryView() {
               value={sort}
               onChange={(e) => {
                 setSort(e.target.value as VideoSort);
-                void refreshLibrary();
+                refreshLibraryNow();
               }}
               className="bg-transparent text-[11px] font-medium text-slate-200 outline-none"
             >

@@ -170,6 +170,42 @@ export async function readClipboardTextSafe(): Promise<string> {
   throw new Error("Clipboard read unavailable");
 }
 
+export interface WatchClipboardOptions {
+  resolvingUrl: boolean;
+  resolveAndPlay: (raw: string, source: string) => Promise<unknown>;
+  pushToast: (
+    message: string,
+    tone?: "info" | "success" | "warning" | "error"
+  ) => void;
+  onFallbackManual: () => void;
+  emptyMessage?: string;
+  errorMessage?: string;
+}
+
+export async function watchFromClipboard({
+  resolvingUrl,
+  resolveAndPlay,
+  pushToast,
+  onFallbackManual,
+  emptyMessage = "Your clipboard is empty. Copy a video link first, or paste it manually.",
+  errorMessage,
+}: WatchClipboardOptions): Promise<void> {
+  if (resolvingUrl) return;
+  try {
+    const text = await readClipboardTextSafe();
+    if (!text.trim()) {
+      pushToast(emptyMessage, "warning");
+      return;
+    }
+    await resolveAndPlay(text, "Clipboard");
+  } catch {
+    if (errorMessage) {
+      pushToast(errorMessage, "info");
+    }
+    onFallbackManual();
+  }
+}
+
 function getConsumedColdLinks(): Set<string> {
   try {
     const raw = sessionStorage.getItem(COLD_DEEP_LINK_STORAGE_KEY);

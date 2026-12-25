@@ -1,6 +1,7 @@
 import { type FormEvent, useEffect, useState } from "react";
 import { Cpu, HardDrive, Sliders, Trash2 } from "lucide-react";
 import { formatBytes } from "../../lib/format";
+import { SPEED_OPTIONS } from "../../lib/constants";
 import { useAppStore } from "../../stores/useAppStore";
 import {
   ActionButton,
@@ -24,13 +25,8 @@ const CACHE_CAP_OPTIONS: ReadonlyArray<SegmentOption<number>> = [
   { value: 8192, label: "8 GB" },
 ];
 
-const SPEED_OPTIONS: ReadonlyArray<SegmentOption<number>> = [
-  { value: 0.5, label: "0.5x" },
-  { value: 1, label: "1x" },
-  { value: 1.25, label: "1.25x" },
-  { value: 1.5, label: "1.5x" },
-  { value: 2, label: "2x" },
-];
+const SPEED_SEGMENT_OPTIONS: ReadonlyArray<SegmentOption<number>> =
+  SPEED_OPTIONS.map((value) => ({ value, label: `${value}x` }));
 
 export function SettingsView() {
   const settings = useAppStore((s) => s.settings);
@@ -57,7 +53,7 @@ export function SettingsView() {
       : 0;
 
   const selectedSpeed =
-    SPEED_OPTIONS.find(
+    SPEED_SEGMENT_OPTIONS.find(
       (opt) => Math.abs(opt.value - settings.default_playback_speed) < 0.01
     )?.value ?? settings.default_playback_speed;
 
@@ -190,7 +186,7 @@ export function SettingsView() {
 
         <SettingsRow label="Default Playback Speed" wrap>
           <SegmentedControl
-            options={SPEED_OPTIONS}
+            options={SPEED_SEGMENT_OPTIONS}
             value={selectedSpeed}
             onChange={(speed) =>
               void patchSettings({ default_playback_speed: speed })

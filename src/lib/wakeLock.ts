@@ -6,6 +6,7 @@ declare global {
   interface Window {
     HermitAndroid?: HermitAndroidBridge;
     __hermitHandleBack?: () => boolean;
+    __hermitClosePlayerOverlay?: () => boolean;
   }
 }
 

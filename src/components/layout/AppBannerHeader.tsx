@@ -1,5 +1,5 @@
 import { ClipboardPaste, Loader2, Search, Settings } from "lucide-react";
-import { readClipboardTextSafe } from "../../lib/intake";
+import { watchFromClipboard } from "../../lib/intake";
 import { useAppStore } from "../../stores/useAppStore";
 
 export function AppBannerHeader() {
@@ -18,17 +18,13 @@ export function AppBannerHeader() {
   };
 
   const handlePasteAndPlay = async () => {
-    if (resolvingUrl) return;
-    try {
-      const text = await readClipboardTextSafe();
-      if (!text.trim()) {
-        pushToast("Clipboard is empty. Copy a video link first.", "warning");
-        return;
-      }
-      await resolveAndPlay(text, "Clipboard");
-    } catch {
-      setQuickAddOpen(true);
-    }
+    await watchFromClipboard({
+      resolvingUrl,
+      resolveAndPlay,
+      pushToast,
+      onFallbackManual: () => setQuickAddOpen(true),
+      emptyMessage: "Clipboard is empty. Copy a video link first.",
+    });
   };
 
   return (
