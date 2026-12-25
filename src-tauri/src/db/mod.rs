@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
@@ -150,6 +150,28 @@ impl Database {
                 )?;
                 tx.commit()?;
             }
+        }
+
+        // Migration v2: ensure collections.name is unique case-insensitively.
+        let v2_applied: Option<i64> = conn
+            .query_row(
+                "SELECT version FROM schema_migrations WHERE version = 2",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if v2_applied.is_none() {
+            let tx = conn.transaction()?;
+            dedupe_case_insensitive_collections(&tx)?;
+            tx.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_collections_name_nocase ON collections(name COLLATE NOCASE)",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (2, ?1)",
+                params![Utc::now().timestamp()],
+            )?;
+            tx.commit()?;
         }
 
         Ok(())
@@ -378,19 +400,23 @@ impl Database {
         &self,
         query: &str,
         platform_filter: Option<Platform>,
+        collection_id: Option<&str>,
         offline_only: bool,
         limit: u32,
+        offset: u32,
     ) -> Result<Vec<VideoRecord>, DbError> {
+        let trimmed_collection = collection_id.map(str::trim).filter(|s| !s.is_empty());
+
         let Some(match_expr) = build_fts5_prefix_query(query) else {
             return self.list_videos(
                 Some(VideoListFilter {
                     platform: platform_filter,
-                    collection_id: None,
+                    collection_id: trimmed_collection.map(str::to_string),
                     offline_only: Some(offline_only),
                 }),
                 Some(VideoSort::Recent),
                 limit,
-                0,
+                offset,
             );
         };
 
@@ -403,19 +429,28 @@ impl Database {
             args.push(Value::Text(platform.as_str().to_string()));
         }
 
+        if let Some(cid) = trimmed_collection {
+            clauses.push(
+                "EXISTS (SELECT 1 FROM collection_videos cv WHERE cv.video_id = v.id AND cv.collection_id = ?)"
+                    .to_string(),
+            );
+            args.push(Value::Text(cid.to_string()));
+        }
+
         if offline_only {
             clauses.push("v.local_video_path IS NOT NULL".to_string());
         }
 
         args.push(Value::Integer(i64::from(limit.clamp(1, 250))));
+        args.push(Value::Integer(i64::from(offset)));
 
         let sql = format!(
             "SELECT {VIDEO_SELECT_COLUMNS}
              FROM videos_fts
              INNER JOIN videos v ON v.rowid = videos_fts.rowid
              WHERE {}
-             ORDER BY bm25(videos_fts), v.created_at DESC
-             LIMIT ?",
+             ORDER BY bm25(videos_fts), v.created_at DESC, v.rowid DESC
+             LIMIT ? OFFSET ?",
             clauses.join(" AND ")
         );
 
@@ -471,10 +506,6 @@ impl Database {
             )
             .optional()?;
 
-        let is_consecutive_same = matches!(
-            latest_history,
-            Some((_, ref last_vid, _, _)) if last_vid == video_id
-        );
         let is_subminute_tick = matches!(
             latest_history,
             Some((_, ref last_vid, last_ts, _))
@@ -493,8 +524,16 @@ impl Database {
             .optional()?;
 
         let dedup_window_secs = 1800;
-        if let Some((hist_id, _, _, prev_completed)) = latest_history.filter(|_| is_consecutive_same) {
+        if let Some((hist_id, _, _, prev_completed)) = latest_history.filter(|(_, last_vid, last_ts, _)| {
+            last_vid == video_id && now.saturating_sub(*last_ts) < dedup_window_secs
+        }) {
+            let transitioned_to_completed = completed && prev_completed == 0;
             let next_completed = if completed || prev_completed != 0 { 1 } else { 0 };
+            let count_delta = if !is_subminute_tick && transitioned_to_completed {
+                1
+            } else {
+                0
+            };
             tx.execute(
                 "UPDATE watch_history SET watched_at = ?1, completed = ?2 WHERE id = ?3",
                 params![now, next_completed, hist_id],
@@ -506,12 +545,14 @@ impl Database {
                      last_accessed_at = ?2,
                      watch_count = watch_count + ?3
                  WHERE id = ?4",
-                params![safe_pos, now, if is_subminute_tick { 0 } else { 1 }, video_id],
+                params![safe_pos, now, count_delta, video_id],
             )?;
         } else if let Some((hist_id, _, prev_completed)) = recent_same_video
             .filter(|(_, last_ts, _)| now.saturating_sub(*last_ts) < dedup_window_secs)
         {
+            let transitioned_to_completed = completed && prev_completed == 0;
             let next_completed = if completed || prev_completed != 0 { 1 } else { 0 };
+            let count_delta = if transitioned_to_completed { 1 } else { 0 };
             tx.execute(
                 "UPDATE watch_history SET watched_at = ?1, completed = ?2 WHERE id = ?3",
                 params![now, next_completed, hist_id],
@@ -521,9 +562,9 @@ impl Database {
                  SET last_position_secs = ?1,
                      last_watched_at = ?2,
                      last_accessed_at = ?2,
-                     watch_count = watch_count + 1
-                 WHERE id = ?3",
-                params![safe_pos, now, video_id],
+                     watch_count = watch_count + ?3
+                 WHERE id = ?4",
+                params![safe_pos, now, count_delta, video_id],
             )?;
         } else {
             tx.execute(
@@ -656,13 +697,41 @@ impl Database {
         Ok(entries)
     }
 
-    pub fn delete_video(&self, video_id: &str) -> Result<Option<VideoRecord>, DbError> {
+    pub fn list_referenced_paths(&self) -> Result<(HashSet<String>, HashSet<String>), DbError> {
         let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
-        let existing = fetch_video_by_id_conn(&conn, video_id)?;
+        let mut stmt = conn.prepare(
+            "SELECT local_video_path, local_thumbnail_path FROM videos \
+             WHERE local_video_path IS NOT NULL OR local_thumbnail_path IS NOT NULL",
+        )?;
+        let mut video_paths = HashSet::new();
+        let mut thumb_paths = HashSet::new();
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, Option<String>>(0)?,
+                row.get::<_, Option<String>>(1)?,
+            ))
+        })?;
+        for row in rows {
+            let (vp, tp) = row?;
+            if let Some(p) = vp.filter(|s| !s.trim().is_empty()) {
+                video_paths.insert(p);
+            }
+            if let Some(p) = tp.filter(|s| !s.trim().is_empty()) {
+                thumb_paths.insert(p);
+            }
+        }
+        Ok((video_paths, thumb_paths))
+    }
+
+    pub fn delete_video(&self, video_id: &str) -> Result<Option<VideoRecord>, DbError> {
+        let mut conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+        let existing = fetch_video_by_id_conn(&tx, video_id)?;
         if existing.is_none() {
             return Ok(None);
         }
-        conn.execute("DELETE FROM videos WHERE id = ?1", params![video_id])?;
+        tx.execute("DELETE FROM videos WHERE id = ?1", params![video_id])?;
+        tx.commit()?;
         Ok(existing)
     }
 
@@ -1073,6 +1142,47 @@ fn load_collection_ids_for_video(conn: &Connection, video_id: &str) -> Result<Ve
     Ok(ids)
 }
 
+fn dedupe_case_insensitive_collections(conn: &Connection) -> Result<(), DbError> {
+    let rows = {
+        let mut stmt = conn.prepare(
+            "SELECT id, name FROM collections ORDER BY created_at ASC, id ASC",
+        )?;
+        let items = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        items
+    };
+
+    let mut reserved_lower: HashSet<String> =
+        rows.iter().map(|(_, name)| name.to_lowercase()).collect();
+    let mut kept_lower: HashSet<String> = HashSet::new();
+
+    for (id, name) in rows {
+        let lower = name.to_lowercase();
+        if kept_lower.insert(lower) {
+            continue;
+        }
+        let mut suffix = 2u32;
+        let new_name = loop {
+            let candidate = format!("{name} ({suffix})");
+            let candidate_lower = candidate.to_lowercase();
+            if reserved_lower.insert(candidate_lower.clone()) {
+                kept_lower.insert(candidate_lower);
+                break candidate;
+            }
+            suffix += 1;
+        };
+        conn.execute(
+            "UPDATE collections SET name = ?1 WHERE id = ?2",
+            params![new_name, id],
+        )?;
+    }
+
+    Ok(())
+}
+
 fn attach_collection_ids(
     conn: &Connection,
     mut videos: Vec<VideoRecord>,
@@ -1081,16 +1191,26 @@ fn attach_collection_ids(
         return Ok(videos);
     }
 
-    let mut stmt = conn.prepare(
-        "SELECT video_id, collection_id FROM collection_videos ORDER BY position ASC, added_at ASC",
-    )?;
     let mut map: HashMap<String, Vec<String>> = HashMap::new();
-    let pairs = stmt.query_map([], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-    })?;
-    for pair in pairs {
-        let (vid, cid) = pair?;
-        map.entry(vid).or_default().push(cid);
+    for chunk in videos.chunks(500) {
+        let placeholders = vec!["?"; chunk.len()].join(", ");
+        let sql = format!(
+            "SELECT video_id, collection_id FROM collection_videos \
+             WHERE video_id IN ({placeholders}) \
+             ORDER BY position ASC, added_at ASC"
+        );
+        let args: Vec<Value> = chunk
+            .iter()
+            .map(|v| Value::Text(v.id.clone()))
+            .collect();
+        let mut stmt = conn.prepare(&sql)?;
+        let pairs = stmt.query_map(rusqlite::params_from_iter(args.iter()), |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for pair in pairs {
+            let (vid, cid) = pair?;
+            map.entry(vid).or_default().push(cid);
+        }
     }
 
     for video in &mut videos {
@@ -1203,7 +1323,7 @@ mod tests {
 
             assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
             assert_eq!(foreign_keys, 1);
-            assert_eq!(migration_version, 1);
+            assert_eq!(migration_version, 2);
         }
 
         // Reopen to verify idempotent migrations.
@@ -1228,7 +1348,9 @@ mod tests {
         ))
         .unwrap();
 
-        let results = db.search_videos_fts("synth*", None, false, 20).unwrap();
+        let results = db
+            .search_videos_fts("synth*", None, None, false, 20, 0)
+            .unwrap();
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].id, "v1");
     }
@@ -1305,19 +1427,25 @@ mod tests {
 
         // Match title prefix, author handle prefix, and notes prefix.
         assert_eq!(
-            db.search_videos_fts("arc*", None, false, 20).unwrap()[0].id,
+            db.search_videos_fts("arc*", None, None, false, 20, 0)
+                .unwrap()[0]
+                .id,
             "v1"
         );
         assert_eq!(
-            db.search_videos_fts("@elena", None, false, 20).unwrap()[0].id,
+            db.search_videos_fts("@elena", None, None, false, 20, 0)
+                .unwrap()[0]
+                .id,
             "v1"
         );
         assert_eq!(
-            db.search_videos_fts("cyber", None, false, 20).unwrap()[0].id,
+            db.search_videos_fts("cyber", None, None, false, 20, 0)
+                .unwrap()[0]
+                .id,
             "v2"
         );
         assert_eq!(
-            db.search_videos_fts("youtube", Some(Platform::YouTubeShorts), false, 20)
+            db.search_videos_fts("youtube", Some(Platform::YouTubeShorts), None, false, 20, 0)
                 .unwrap()
                 .len(),
             1
@@ -1325,25 +1453,29 @@ mod tests {
 
         // Ensure reserved keywords/punctuation do not fail FTS5 MATCH parsing.
         assert!(build_fts5_prefix_query("AND OR NOT : - \"test\"").is_some());
-        let keyword_res = db.search_videos_fts("AND neon", None, false, 20).unwrap();
+        let keyword_res = db
+            .search_videos_fts("AND neon", None, None, false, 20, 0)
+            .unwrap();
         assert!(keyword_res.is_empty());
 
         // Update notes and verify old term is removed and new term is indexed via UPDATE trigger.
         db.update_video_notes("v2", "clean pour over recipe")
             .unwrap();
         assert!(db
-            .search_videos_fts("cyber*", None, false, 20)
+            .search_videos_fts("cyber*", None, None, false, 20, 0)
             .unwrap()
             .is_empty());
         assert_eq!(
-            db.search_videos_fts("pour", None, false, 20).unwrap()[0].id,
+            db.search_videos_fts("pour", None, None, false, 20, 0)
+                .unwrap()[0]
+                .id,
             "v2"
         );
 
         // Delete video and verify DELETE trigger clears FTS index cleanly.
         db.delete_video("v1").unwrap();
         assert!(db
-            .search_videos_fts("arcade*", None, false, 20)
+            .search_videos_fts("arcade*", None, None, false, 20, 0)
             .unwrap()
             .is_empty());
     }
@@ -1452,7 +1584,7 @@ mod tests {
         let v1_within_window = db
             .update_video_progress_at("v1", 2.0, false, 1_700_000_120)
             .unwrap();
-        assert_eq!(v1_within_window.watch_count, 2);
+        assert_eq!(v1_within_window.watch_count, 1);
         let history_deduped = db.list_watch_history(20, 0).unwrap();
         assert_eq!(history_deduped.len(), 2);
         assert_eq!(history_deduped[0].video_id, "v1");
@@ -1465,7 +1597,7 @@ mod tests {
         let v1_after_window = db
             .update_video_progress_at("v1", 4.0, false, 1_700_002_100)
             .unwrap();
-        assert_eq!(v1_after_window.watch_count, 3);
+        assert_eq!(v1_after_window.watch_count, 2);
 
         let history = db.list_watch_history(20, 0).unwrap();
         assert_eq!(history.len(), 4);
@@ -1533,5 +1665,322 @@ mod tests {
         assert!((updated.default_playback_speed - 1.5).abs() < 0.001);
         assert_eq!(updated.global_shortcut, "Ctrl+Alt+H");
         assert!(!updated.clipboard_auto_detect);
+    }
+
+    #[test]
+    fn fts_search_filters_by_collection_and_paginates_with_offset() {
+        let db = Database::open_in_memory().unwrap();
+        let col_a = db.create_collection("Alpha", None, None).unwrap();
+        let col_b = db.create_collection("Beta", None, None).unwrap();
+
+        for idx in 1..=4 {
+            let id = format!("v{idx}");
+            let mut input = sample_input(
+                &id,
+                Platform::TikTok,
+                &format!("https://www.tiktok.com/@c/video/{idx}"),
+                &format!("Synthwave Mix {idx}"),
+                Some("Artist"),
+                Some("@artist"),
+            );
+            input.created_at = 1_700_000_000 + idx;
+            db.upsert_resolved_video(&input).unwrap();
+        }
+
+        db.set_video_collections("v1", std::slice::from_ref(&col_a.id))
+            .unwrap();
+        db.set_video_collections("v2", std::slice::from_ref(&col_a.id))
+            .unwrap();
+        db.set_video_collections("v3", std::slice::from_ref(&col_a.id))
+            .unwrap();
+        db.set_video_collections("v4", std::slice::from_ref(&col_b.id))
+            .unwrap();
+
+        let page1 = db
+            .search_videos_fts("synthwave", None, Some(&col_a.id), false, 2, 0)
+            .unwrap();
+        let page2 = db
+            .search_videos_fts("synthwave", None, Some(&col_a.id), false, 2, 2)
+            .unwrap();
+        assert_eq!(page1.len(), 2);
+        assert_eq!(page2.len(), 1);
+        assert!(page1.iter().all(|v| v.collection_ids.contains(&col_a.id)));
+        assert!(page2.iter().all(|v| v.collection_ids.contains(&col_a.id)));
+        assert!(!page1.iter().chain(page2.iter()).any(|v| v.id == "v4"));
+
+        let mut seen: std::collections::HashSet<String> = page1.into_iter().map(|v| v.id).collect();
+        seen.extend(page2.into_iter().map(|v| v.id));
+        assert_eq!(seen.len(), 3);
+
+        // Punctuation-only query falls back to list_videos while honoring collection_id + offset.
+        let fallback_page1 = db
+            .search_videos_fts("!!!", None, Some(&col_a.id), false, 2, 0)
+            .unwrap();
+        let fallback_page2 = db
+            .search_videos_fts("!!!", None, Some(&col_a.id), false, 2, 2)
+            .unwrap();
+        assert_eq!(fallback_page1.len(), 2);
+        assert_eq!(fallback_page2.len(), 1);
+        assert!(fallback_page1
+            .iter()
+            .chain(fallback_page2.iter())
+            .all(|v| v.id != "v4"));
+    }
+
+    #[test]
+    fn collections_reject_case_insensitive_duplicate_names() {
+        let db = Database::open_in_memory().unwrap();
+        db.create_collection("Favorites", None, None).unwrap();
+
+        let dup = db.create_collection("favorites", None, None);
+        assert!(dup.is_err(), "expected case-insensitive duplicate to fail");
+
+        let other = db.create_collection("Saved", None, None).unwrap();
+        let rename_dup = db.rename_collection(&other.id, "FAVORITES", None, None);
+        assert!(
+            rename_dup.is_err(),
+            "expected case-insensitive rename duplicate to fail"
+        );
+    }
+
+    #[test]
+    fn migration_v2_dedupes_existing_case_insensitive_collection_names() {
+        let temp_dir = std::env::temp_dir().join(format!("hermit_mig_v2_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let db_path = temp_dir.join("hermit_eyes.db");
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(MIGRATION_V1).unwrap();
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS schema_migrations (
+                    version INTEGER PRIMARY KEY,
+                    applied_at INTEGER NOT NULL
+                )",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (1, 1700000000)",
+                [],
+            )
+            .unwrap();
+            // Drop index if schema v1 already created it so we can simulate a legacy v1 DB.
+            conn.execute("DROP INDEX IF EXISTS idx_collections_name_nocase", [])
+                .unwrap();
+            conn.execute(
+                "INSERT INTO collections (id, name, accent_color, icon, created_at) VALUES
+                 ('c1', 'Favorites', '#2F91EB', NULL, 100),
+                 ('c2', 'favorites', '#2F91EB', NULL, 200),
+                 ('c3', 'Favorites (2)', '#2F91EB', NULL, 300)",
+                [],
+            )
+            .unwrap();
+        }
+
+        let db = Database::open(&db_path).expect("migration v2 should succeed on case duplicates");
+        let cols = db.list_collections().unwrap();
+        assert_eq!(cols.len(), 3);
+        let names: Vec<String> = cols.iter().map(|c| c.name.clone()).collect();
+        assert_eq!(names, vec!["Favorites", "favorites (3)", "Favorites (2)"]);
+        assert!(db.create_collection("FAVORITES", None, None).is_err());
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn watch_count_does_not_inflate_when_alternating_videos_within_dedup_window() {
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_resolved_video(&sample_input(
+            "v1",
+            Platform::TikTok,
+            "https://www.tiktok.com/@a/video/101",
+            "Clip One",
+            None,
+            None,
+        ))
+        .unwrap();
+        db.upsert_resolved_video(&sample_input(
+            "v2",
+            Platform::TikTok,
+            "https://www.tiktok.com/@a/video/102",
+            "Clip Two",
+            None,
+            None,
+        ))
+        .unwrap();
+
+        // Start watching v1 and v2.
+        let v1 = db
+            .update_video_progress_at("v1", 2.0, false, 1_700_000_000)
+            .unwrap();
+        assert_eq!(v1.watch_count, 1);
+        let v2 = db
+            .update_video_progress_at("v2", 2.0, false, 1_700_000_010)
+            .unwrap();
+        assert_eq!(v2.watch_count, 1);
+
+        // Rapidly alternate back and forth inside the 30-min dedup window.
+        let v1 = db
+            .update_video_progress_at("v1", 4.0, false, 1_700_000_020)
+            .unwrap();
+        assert_eq!(v1.watch_count, 1);
+        let v2 = db
+            .update_video_progress_at("v2", 5.0, false, 1_700_000_030)
+            .unwrap();
+        assert_eq!(v2.watch_count, 1);
+        let v1 = db
+            .update_video_progress_at("v1", 6.0, false, 1_700_000_120)
+            .unwrap();
+        assert_eq!(v1.watch_count, 1);
+
+        // Transitioning v1's existing row to completed increments once, and repeat completed pings do not.
+        let v1_done = db
+            .update_video_progress_at("v1", 32.0, true, 1_700_000_200)
+            .unwrap();
+        assert_eq!(v1_done.watch_count, 2);
+        db.update_video_progress_at("v2", 6.0, false, 1_700_000_210)
+            .unwrap();
+        let v1_done_again = db
+            .update_video_progress_at("v1", 32.0, true, 1_700_000_220)
+            .unwrap();
+        assert_eq!(v1_done_again.watch_count, 2);
+
+        // After the 30-min window, a new history row is inserted and watch_count increments.
+        let v1_new_session = db
+            .update_video_progress_at("v1", 1.0, false, 1_700_002_200)
+            .unwrap();
+        assert_eq!(v1_new_session.watch_count, 3);
+    }
+
+    #[test]
+    fn delete_video_is_transactional_and_returns_deleted_record() {
+        let db = Database::open_in_memory().unwrap();
+        let col = db.create_collection("Archive", None, None).unwrap();
+        db.upsert_resolved_video(&sample_input(
+            "v1",
+            Platform::Instagram,
+            "https://www.instagram.com/reel/DelTx1/",
+            "To Delete",
+            Some("Author"),
+            Some("@author"),
+        ))
+        .unwrap();
+        db.set_video_collections("v1", std::slice::from_ref(&col.id))
+            .unwrap();
+        db.update_video_progress_at("v1", 10.0, true, 1_700_000_000)
+            .unwrap();
+
+        let deleted = db.delete_video("v1").unwrap().expect("should return record");
+        assert_eq!(deleted.id, "v1");
+        assert_eq!(deleted.title, "To Delete");
+        assert_eq!(deleted.collection_ids, vec![col.id]);
+        assert!(db.get_video("v1").unwrap().is_none());
+        assert!(db.list_watch_history(10, 0).unwrap().is_empty());
+        assert_eq!(db.list_collections().unwrap()[0].video_count, 0);
+
+        // Deleting a non-existent ID returns None cleanly.
+        assert!(db.delete_video("v1").unwrap().is_none());
+    }
+
+    #[test]
+    fn attach_collection_ids_only_returns_ids_for_requested_page() {
+        let db = Database::open_in_memory().unwrap();
+        let c1 = db.create_collection("C1", None, None).unwrap();
+        let c2 = db.create_collection("C2", None, None).unwrap();
+        let c3 = db.create_collection("C3", None, None).unwrap();
+
+        let v1 = db
+            .upsert_resolved_video(&sample_input(
+                "v1",
+                Platform::TikTok,
+                "https://www.tiktok.com/@p/video/1",
+                "One",
+                None,
+                None,
+            ))
+            .unwrap();
+        let v2 = db
+            .upsert_resolved_video(&sample_input(
+                "v2",
+                Platform::TikTok,
+                "https://www.tiktok.com/@p/video/2",
+                "Two",
+                None,
+                None,
+            ))
+            .unwrap();
+        let v3 = db
+            .upsert_resolved_video(&sample_input(
+                "v3",
+                Platform::TikTok,
+                "https://www.tiktok.com/@p/video/3",
+                "Three",
+                None,
+                None,
+            ))
+            .unwrap();
+
+        db.set_video_collections("v1", &[c1.id.clone(), c2.id.clone()])
+            .unwrap();
+        db.set_video_collections("v2", std::slice::from_ref(&c3.id))
+            .unwrap();
+
+        let conn = db.conn.lock().unwrap();
+        let empty = attach_collection_ids(&conn, Vec::new()).unwrap();
+        assert!(empty.is_empty());
+
+        let page = attach_collection_ids(&conn, vec![v1, v3]).unwrap();
+        assert_eq!(page.len(), 2);
+        assert_eq!(page[0].collection_ids, vec![c1.id, c2.id]);
+        assert!(page[1].collection_ids.is_empty());
+
+        let other_page = attach_collection_ids(&conn, vec![v2]).unwrap();
+        assert_eq!(other_page[0].collection_ids, vec![c3.id]);
+    }
+
+    #[test]
+    fn list_referenced_paths_returns_video_and_thumbnail_paths() {
+        let db = Database::open_in_memory().unwrap();
+        let mut v1 = sample_input(
+            "v1",
+            Platform::TikTok,
+            "https://www.tiktok.com/@r/video/1",
+            "Cached Both",
+            None,
+            None,
+        );
+        v1.local_thumbnail_path = Some("/app/thumbs/t1.jpg".to_string());
+        db.upsert_resolved_video(&v1).unwrap();
+        db.set_video_offline_cache("v1", "/app/videos/v1.mp4", 1024, 1_700_000_010)
+            .unwrap();
+
+        let mut v2 = sample_input(
+            "v2",
+            Platform::Instagram,
+            "https://www.instagram.com/reel/r2/",
+            "Thumb Only",
+            None,
+            None,
+        );
+        v2.local_thumbnail_path = Some("/app/thumbs/t2.png".to_string());
+        db.upsert_resolved_video(&v2).unwrap();
+
+        db.upsert_resolved_video(&sample_input(
+            "v3",
+            Platform::YouTubeShorts,
+            "https://www.youtube.com/shorts/r3",
+            "No Local Files",
+            None,
+            None,
+        ))
+        .unwrap();
+
+        let (videos, thumbs) = db.list_referenced_paths().unwrap();
+        assert_eq!(videos.len(), 1);
+        assert!(videos.contains("/app/videos/v1.mp4"));
+        assert_eq!(thumbs.len(), 2);
+        assert!(thumbs.contains("/app/thumbs/t1.jpg"));
+        assert!(thumbs.contains("/app/thumbs/t2.png"));
     }
 }

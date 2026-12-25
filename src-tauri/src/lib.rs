@@ -126,6 +126,26 @@ fn referer_for_platform(platform: Platform) -> &'static str {
     }
 }
 
+fn is_nonempty_local_file(path: Option<&str>) -> bool {
+    path.map(Path::new)
+        .is_some_and(|p| std::fs::metadata(p).map(|m| m.is_file() && m.len() > 0).unwrap_or(false))
+}
+
+async fn run_db_blocking<T, F>(db: &Database, f: F) -> Result<T, ApiError>
+where
+    T: Send + 'static,
+    F: FnOnce(&Database) -> Result<T, DbError> + Send + 'static,
+{
+    let db = db.clone();
+    tokio::task::spawn_blocking(move || f(&db))
+        .await
+        .map_err(|err| {
+            tracing::error!(error = %err, "Blocking database task failed");
+            ApiError::storage("Internal database task error.")
+        })?
+        .map_err(map_db_error)
+}
+
 async fn resolve_and_persist(
     raw_input: &str,
     resolver: &LinkResolver,
@@ -136,29 +156,31 @@ async fn resolve_and_persist(
         Ok(res) => res,
         Err(err) => {
             if let Some(url) = extract_first_url(raw_input) {
-                if let Ok(Some(existing)) = db.get_video_by_any_url(&url) {
-                    let local_ready = existing
-                        .local_video_path
-                        .as_deref()
-                        .map(Path::new)
-                        .is_some_and(|p| {
-                            std::fs::metadata(p)
-                                .map(|m| m.is_file() && m.len() > 0)
-                                .unwrap_or(false)
-                        });
-                    if local_ready
-                        || matches!(
-                            err,
-                            ResolverError::OfflineOrNetwork(_) | ResolverError::NetworkError(_)
-                        )
-                    {
+                let is_network_err = matches!(
+                    err,
+                    ResolverError::OfflineOrNetwork(_) | ResolverError::NetworkError(_)
+                );
+                let fallback = run_db_blocking(db, move |db| {
+                    let Some(existing) = db.get_video_by_any_url(&url)? else {
+                        return Ok(None);
+                    };
+                    let local_ready = is_nonempty_local_file(existing.local_video_path.as_deref());
+                    if local_ready || is_network_err {
                         let _ = db.touch_video_accessed(&existing.id, Utc::now().timestamp());
-                        let mut media =
-                            video_record_to_resolved_media(existing, resolver.proxy(), None);
-                        media.already_in_library = true;
-                        cache.set_active_playback_video(Some(media.id.clone()));
-                        return Ok(media);
+                        return Ok(Some(existing));
                     }
+                    Ok(None)
+                })
+                .await
+                .ok()
+                .flatten();
+
+                if let Some(existing) = fallback {
+                    let mut media =
+                        video_record_to_resolved_media(existing, resolver.proxy(), None);
+                    media.already_in_library = true;
+                    cache.set_active_playback_video(Some(media.id.clone()));
+                    return Ok(media);
                 }
             }
             return Err(map_resolver_error(err));
@@ -187,26 +209,26 @@ async fn resolve_and_persist(
         None
     };
 
-    let outcome = db
-        .upsert_resolved_video_with_status(&UpsertVideoInput {
-            id: resolved.id.clone(),
-            platform: resolved.platform,
-            original_url: resolved.original_url.clone(),
-            canonical_url: resolved.canonical_url.clone(),
-            platform_video_id: resolved.platform_video_id.clone(),
-            title: resolved.title.clone(),
-            author_name: resolved.author_name.clone(),
-            author_handle: resolved.author_handle.clone(),
-            thumbnail_url: resolved.thumbnail_url.clone(),
-            local_thumbnail_path: local_thumb_path,
-            duration_secs: resolved.duration_secs,
-            embed_url: resolved.embed_url.clone(),
-            created_at: resolved.created_at,
-        })
-        .map_err(map_db_error)?;
+    let upsert_input = UpsertVideoInput {
+        id: resolved.id.clone(),
+        platform: resolved.platform,
+        original_url: resolved.original_url.clone(),
+        canonical_url: resolved.canonical_url.clone(),
+        platform_video_id: resolved.platform_video_id.clone(),
+        title: resolved.title.clone(),
+        author_name: resolved.author_name.clone(),
+        author_handle: resolved.author_handle.clone(),
+        thumbnail_url: resolved.thumbnail_url.clone(),
+        local_thumbnail_path: local_thumb_path,
+        duration_secs: resolved.duration_secs,
+        embed_url: resolved.embed_url.clone(),
+        created_at: resolved.created_at,
+    };
+    let outcome = run_db_blocking(db, move |db| db.upsert_resolved_video_with_status(&upsert_input))
+        .await?;
 
     let mut final_media =
-        merge_saved_record_into_resolved(&mut resolved, outcome.record, resolver.proxy(), db);
+        merge_saved_record_into_resolved(&mut resolved, outcome.record, resolver.proxy(), db).await;
     final_media.already_in_library = outcome.already_existed;
     cache.set_active_playback_video(Some(final_media.id.clone()));
     Ok(final_media)
@@ -218,7 +240,8 @@ async fn re_resolve_and_persist(
     db: &Database,
     cache: &CacheManager,
 ) -> Result<ResolvedMedia, ApiError> {
-    let existing = db.get_video(video_id).map_err(map_db_error)?;
+    let vid = video_id.to_string();
+    let existing = run_db_blocking(db, move |db| db.get_video(&vid)).await?;
     if let Some(record) = existing {
         let mut resolved = resolver
             .resolve_canonical(
@@ -246,30 +269,26 @@ async fn re_resolve_and_persist(
             None
         };
 
-        let saved = db
-            .upsert_resolved_video(&UpsertVideoInput {
-                id: record.id.clone(),
-                platform: resolved.platform,
-                original_url: record.original_url,
-                canonical_url: resolved.canonical_url.clone(),
-                platform_video_id: resolved.platform_video_id.clone(),
-                title: resolved.title.clone(),
-                author_name: resolved.author_name.clone(),
-                author_handle: resolved.author_handle.clone(),
-                thumbnail_url: resolved.thumbnail_url.clone(),
-                local_thumbnail_path: local_thumb_path,
-                duration_secs: resolved.duration_secs,
-                embed_url: resolved.embed_url.clone(),
-                created_at: record.created_at,
-            })
-            .map_err(map_db_error)?;
+        let upsert_input = UpsertVideoInput {
+            id: record.id.clone(),
+            platform: resolved.platform,
+            original_url: record.original_url,
+            canonical_url: resolved.canonical_url.clone(),
+            platform_video_id: resolved.platform_video_id.clone(),
+            title: resolved.title.clone(),
+            author_name: resolved.author_name.clone(),
+            author_handle: resolved.author_handle.clone(),
+            thumbnail_url: resolved.thumbnail_url.clone(),
+            local_thumbnail_path: local_thumb_path,
+            duration_secs: resolved.duration_secs,
+            embed_url: resolved.embed_url.clone(),
+            created_at: record.created_at,
+        };
+        let saved = run_db_blocking(db, move |db| db.upsert_resolved_video(&upsert_input)).await?;
 
-        return Ok(merge_saved_record_into_resolved(
-            &mut resolved,
-            saved,
-            resolver.proxy(),
-            db,
-        ));
+        return Ok(
+            merge_saved_record_into_resolved(&mut resolved, saved, resolver.proxy(), db).await,
+        );
     }
 
     resolver
@@ -278,20 +297,25 @@ async fn re_resolve_and_persist(
         .map_err(map_resolver_error)
 }
 
-fn merge_saved_record_into_resolved(
+async fn merge_saved_record_into_resolved(
     resolved: &mut ResolvedMedia,
     saved: VideoRecord,
     proxy: &StreamProxyState,
     db: &Database,
 ) -> ResolvedMedia {
-    let local_ready = saved
-        .local_video_path
-        .as_deref()
-        .map(Path::new)
-        .is_some_and(|p| std::fs::metadata(p).map(|m| m.is_file() && m.len() > 0).unwrap_or(false));
+    let saved_id = saved.id.clone();
+    let local_path = saved.local_video_path.clone();
+    let local_ready = run_db_blocking(db, move |db| {
+        let ready = is_nonempty_local_file(local_path.as_deref());
+        if ready {
+            let _ = db.touch_video_accessed(&saved_id, Utc::now().timestamp());
+        }
+        Ok(ready)
+    })
+    .await
+    .unwrap_or(false);
 
     if local_ready {
-        let _ = db.touch_video_accessed(&saved.id, Utc::now().timestamp());
         let mut media =
             video_record_to_resolved_media(saved, proxy, Some(resolved.diagnostics.clone()));
         media.caption_tracks = resolved.caption_tracks.clone();
@@ -360,19 +384,20 @@ async fn get_playback_session(
     cache: State<'_, CacheManager>,
     proxy: State<'_, StreamProxyState>,
 ) -> Result<ResolvedMedia, ApiError> {
-    let record = db
-        .get_video(&video_id)
-        .map_err(map_db_error)?
-        .ok_or_else(|| ApiError::not_found("Video not found."))?;
-
-    let local_ready = record
-        .local_video_path
-        .as_deref()
-        .map(Path::new)
-        .is_some_and(|p| std::fs::metadata(p).map(|m| m.is_file() && m.len() > 0).unwrap_or(false));
+    let vid = video_id.clone();
+    let (record, local_ready) = run_db_blocking(&db, move |db| {
+        let Some(rec) = db.get_video(&vid)? else {
+            return Err(DbError::NotFound(vid));
+        };
+        let ready = is_nonempty_local_file(rec.local_video_path.as_deref());
+        if ready {
+            let _ = db.touch_video_accessed(&rec.id, Utc::now().timestamp());
+        }
+        Ok((rec, ready))
+    })
+    .await?;
 
     if local_ready {
-        let _ = db.touch_video_accessed(&record.id, Utc::now().timestamp());
         let mut media =
             video_record_to_resolved_media(record, &proxy, resolver.get_diagnostics(&video_id));
         if media.playback_mode == PlaybackMode::LocalCache {
@@ -403,7 +428,8 @@ async fn get_video_captions(
     resolver: State<'_, LinkResolver>,
     db: State<'_, Database>,
 ) -> Result<VideoCaptionsResponse, ApiError> {
-    let record = db.get_video(&video_id).map_err(map_db_error)?;
+    let vid = video_id.clone();
+    let record = run_db_blocking(&db, move |db| db.get_video(&vid)).await?;
     let (platform, canonical_url) = if let Some(rec) = record {
         (Some(rec.platform), rec.canonical_url)
     } else if let Some(mem) = resolver.get_recorded_media(&video_id) {
@@ -439,15 +465,19 @@ fn get_video(video_id: String, db: State<'_, Database>) -> Result<Option<VideoRe
 fn search_videos_fts(
     query: String,
     platform_filter: Option<Platform>,
+    collection_id: Option<String>,
     offline_only: Option<bool>,
     limit: Option<u32>,
+    offset: Option<u32>,
     db: State<'_, Database>,
 ) -> Result<Vec<VideoRecord>, ApiError> {
     db.search_videos_fts(
         &query,
         platform_filter,
+        collection_id.as_deref(),
         offline_only.unwrap_or(false),
         limit.unwrap_or(100),
+        offset.unwrap_or(0),
     )
     .map_err(map_db_error)
 }
@@ -726,6 +756,22 @@ pub fn run() {
 
             let cache_manager = CacheManager::new(thumbs_dir, videos_dir, setup_proxy.clone())
                 .map_err(|e| std::io::Error::other(e.to_string()))?;
+
+            match db.list_referenced_paths() {
+                Ok((ref_videos, ref_thumbs)) => {
+                    let removed = cache_manager.reconcile_orphans(&ref_videos, &ref_thumbs);
+                    tracing::info!(
+                        removed_count = removed,
+                        "Reconciled orphaned cache files"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %redact_url_queries(&err.to_string()),
+                        "Failed to list referenced cache paths for orphan reconciliation"
+                    );
+                }
+            }
 
             app.manage(db);
             app.manage(cache_manager);

@@ -96,6 +96,8 @@ CREATE TABLE IF NOT EXISTS collections (
     created_at INTEGER NOT NULL
 );
 
+CREATE UNIQUE INDEX IF NOT EXISTS idx_collections_name_nocase ON collections(name COLLATE NOCASE);
+
 CREATE TABLE IF NOT EXISTS collection_videos (
     collection_id TEXT NOT NULL,
     video_id TEXT NOT NULL,
