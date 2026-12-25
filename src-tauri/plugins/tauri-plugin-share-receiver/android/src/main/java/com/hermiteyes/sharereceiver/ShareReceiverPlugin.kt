@@ -2,6 +2,7 @@ package com.hermiteyes.sharereceiver
 
 import android.app.Activity
 import android.content.Intent
+import android.net.Uri
 import android.util.Log
 import android.webkit.WebView
 import app.tauri.annotation.Command
@@ -21,7 +22,9 @@ class ShareReceiverPlugin(private val activity: Activity) : Plugin(activity) {
     companion object {
         private const val TAG = "HermitShareReceiver"
         private const val EVENT_RECEIVED = "share-receiver://received"
-        private val URL_REGEX = Regex("""https?://[^\s<>"'`]+""")
+        private const val MAX_EXTRA_TEXT_LEN = 16_384
+        private const val MAX_PENDING_QUEUE = 32
+        private val URL_REGEX = Regex("""https?://[^\s<>"'`]+""", RegexOption.IGNORE_CASE)
         private val TRAILING_PUNCT = charArrayOf('.', ',', ')', ']', '}', ';', ':', '!', '?', '\'', '"')
     }
 
@@ -30,9 +33,7 @@ class ShareReceiverPlugin(private val activity: Activity) : Plugin(activity) {
         val initialIntent = activity.intent
         val payload = extractSharePayload(initialIntent, "cold_start")
         if (payload != null) {
-            synchronized(queueLock) {
-                pendingQueue.addLast(payload)
-            }
+            enqueuePending(payload)
             clearConsumedShareIntent(initialIntent)
             Log.i(TAG, "Captured cold_start share intent; queued for drain")
         }
@@ -47,11 +48,18 @@ class ShareReceiverPlugin(private val activity: Activity) : Plugin(activity) {
                 trigger(EVENT_RECEIVED, payload)
                 Log.i(TAG, "Delivered warm_start share intent via event channel")
             } else {
-                synchronized(queueLock) {
-                    pendingQueue.addLast(payload)
-                }
+                enqueuePending(payload)
                 Log.i(TAG, "Queued warm_start share intent (listener not ready)")
             }
+        }
+    }
+
+    private fun enqueuePending(payload: JSObject) {
+        synchronized(queueLock) {
+            while (pendingQueue.size >= MAX_PENDING_QUEUE) {
+                pendingQueue.removeFirst()
+            }
+            pendingQueue.addLast(payload)
         }
     }
 
@@ -79,10 +87,14 @@ class ShareReceiverPlugin(private val activity: Activity) : Plugin(activity) {
         if (!mime.startsWith("text/")) {
             return null
         }
-        val rawText = intent.getStringExtra(Intent.EXTRA_TEXT)
-            ?: intent.getStringExtra(Intent.EXTRA_SUBJECT)
-            ?: return null
-        val trimmed = rawText.trim()
+        val rawText = try {
+            intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()
+                ?: intent.getCharSequenceExtra(Intent.EXTRA_SUBJECT)?.toString()
+        } catch (_: Throwable) {
+            return null
+        } ?: return null
+
+        val trimmed = truncateSafely(rawText.trim(), MAX_EXTRA_TEXT_LEN)
         if (trimmed.isEmpty()) {
             return null
         }
@@ -97,6 +109,15 @@ class ShareReceiverPlugin(private val activity: Activity) : Plugin(activity) {
         }
     }
 
+    private fun truncateSafely(text: String, maxLen: Int): String {
+        if (text.length <= maxLen) return text
+        var end = maxLen
+        if (end > 0 && Character.isHighSurrogate(text[end - 1])) {
+            end -= 1
+        }
+        return text.substring(0, end)
+    }
+
     private fun clearConsumedShareIntent(intent: Intent?) {
         if (intent == null) return
         intent.action = Intent.ACTION_MAIN
@@ -106,11 +127,22 @@ class ShareReceiverPlugin(private val activity: Activity) : Plugin(activity) {
     }
 
     private fun extractFirstUrl(raw: String): String? {
-        val match = URL_REGEX.find(raw) ?: return null
-        var candidate = match.value
-        while (candidate.isNotEmpty() && TRAILING_PUNCT.contains(candidate.last())) {
-            candidate = candidate.dropLast(1)
+        for (match in URL_REGEX.findAll(raw)) {
+            var candidate = match.value
+            while (candidate.isNotEmpty() && TRAILING_PUNCT.contains(candidate.last())) {
+                candidate = candidate.dropLast(1)
+            }
+            if (candidate.isEmpty()) continue
+            val uri = try {
+                Uri.parse(candidate)
+            } catch (_: Throwable) {
+                null
+            } ?: continue
+            val scheme = uri.scheme?.lowercase()
+            if ((scheme == "http" || scheme == "https") && !uri.host.isNullOrBlank()) {
+                return candidate
+            }
         }
-        return candidate.ifEmpty { null }
+        return null
     }
 }
