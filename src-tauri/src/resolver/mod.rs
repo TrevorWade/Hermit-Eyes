@@ -350,17 +350,19 @@ impl LinkResolver {
         diagnostics.direct_stream_found = extracted.direct_stream.is_some();
 
         let (playback_mode, stream_proxy_url) = if let Some(stream) = extracted.direct_stream {
-            if let Ok(mut guard) = self.streams.write() {
-                guard.insert(extracted.canonical_url.clone(), stream.clone());
-            }
             match self
                 .proxy
-                .register_remote(stream.url, stream.headers, stream.content_type)
+                .register_remote(stream.url.clone(), stream.headers.clone(), stream.content_type.clone())
             {
-                Ok(token) => (
-                    PlaybackMode::DirectProxy,
-                    Some(StreamProxyState::proxy_url_for_token(&token)),
-                ),
+                Ok(token) => {
+                    if let Ok(mut guard) = self.streams.write() {
+                        guard.insert(extracted.canonical_url.clone(), stream);
+                    }
+                    (
+                        PlaybackMode::DirectProxy,
+                        Some(StreamProxyState::proxy_url_for_token(&token)),
+                    )
+                }
                 Err(err) => {
                     diagnostics.direct_stream_found = false;
                     diagnostics
@@ -413,6 +415,66 @@ impl LinkResolver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct StubExtractor {
+        stream_url: &'static str,
+    }
+
+    impl PlatformExtractor for StubExtractor {
+        fn platform(&self) -> Platform {
+            Platform::TikTok
+        }
+
+        fn extract<'a>(
+            &'a self,
+            _ctx: &'a ResolveContext<'a>,
+        ) -> Pin<Box<dyn Future<Output = Result<ExtractedVideo, ResolverError>> + Send + 'a>> {
+            let stream_url = self.stream_url.to_string();
+            Box::pin(async move {
+                Ok(ExtractedVideo {
+                    canonical_url: "https://www.tiktok.com/@test/video/123".to_string(),
+                    platform_video_id: "123".to_string(),
+                    title: "Test".to_string(),
+                    author_name: None,
+                    author_handle: None,
+                    thumbnail_url: None,
+                    duration_secs: None,
+                    direct_stream: Some(ExtractedStream {
+                        url: stream_url,
+                        headers: vec![],
+                        content_type: Some("video/mp4".to_string()),
+                    }),
+                    embed_url: "https://www.tiktok.com/embed/v2/123".to_string(),
+                    subtitle_tracks: vec![],
+                    diagnostics: ResolveDiagnostics::default(),
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn rejected_stream_url_is_not_cached_in_streams() {
+        let proxy = StreamProxyState::new();
+        let mut resolver = LinkResolver::new(proxy);
+        resolver.extractors.insert(
+            Platform::TikTok,
+            Box::new(StubExtractor {
+                stream_url: "http://127.0.0.1:8080/internal.mp4",
+            }),
+        );
+
+        let media = resolver
+            .resolve_raw_input("https://www.tiktok.com/@test/video/123")
+            .await
+            .unwrap();
+
+        assert_eq!(media.playback_mode, PlaybackMode::EmbedFallback);
+        assert!(media.stream_proxy_url.is_none());
+        assert!(!media.diagnostics.direct_stream_found);
+        assert!(resolver
+            .get_cached_stream_by_canonical(&media.canonical_url)
+            .is_none());
+    }
 
     #[tokio::test]
     #[ignore = "Requires live internet access to test all four upstream platforms"]

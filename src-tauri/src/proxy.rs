@@ -735,7 +735,7 @@ async fn serve_remote_stream(
                 Err(err) => {
                     tracing::warn!(
                         url = %sanitize_url_for_log(&current_url),
-                        error = %err,
+                        error = %err.without_url(),
                         "Upstream stream request failed"
                     );
                     return simple_response(

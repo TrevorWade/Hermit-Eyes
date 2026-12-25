@@ -245,7 +245,7 @@ pub async fn read_body_limited(
     while let Some(chunk) = response
         .chunk()
         .await
-        .map_err(|e| format!("Failed reading response body: {e}"))?
+        .map_err(|e| format!("Failed reading response body: {}", e.without_url()))?
     {
         if buf.len().saturating_add(chunk.len()) > max_bytes {
             return Err(format!(
@@ -422,6 +422,36 @@ mod tests {
         assert!(
             err.contains("exceeded maximum"),
             "unexpected error message: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_body_limited_error_strips_url_query_string() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 512];
+            let _ = socket.read(&mut req_buf).await;
+            let header = "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nshort";
+            let _ = socket.write_all(header.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let resp = client
+            .get(format!("http://{addr}/stream?sig=TOP_SECRET_TOKEN&exp=999"))
+            .send()
+            .await
+            .unwrap();
+        let err = read_body_limited(resp, 256).await.unwrap_err();
+        assert!(
+            err.contains("Failed reading response body"),
+            "unexpected error message: {err}"
+        );
+        assert!(
+            !err.contains("TOP_SECRET_TOKEN") && !err.contains("sig="),
+            "error leaked query string: {err}"
         );
     }
 }
