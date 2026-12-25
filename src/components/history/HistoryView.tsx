@@ -89,7 +89,7 @@ export function HistoryView() {
                     "Watch History"
                   )
                 }
-                className="group flex w-full min-w-0 items-center gap-3.5 px-3.5 py-2.5 text-left transition-colors hover:bg-surface-2 focus-visible:bg-surface-2 focus-visible:outline-none"
+                className="group flex w-full min-w-0 items-center gap-3.5 px-3.5 py-2.5 text-left transition-colors hover:bg-surface-2 focus-visible:bg-surface-2"
               >
                 <div className="relative aspect-[9/16] w-9 shrink-0 overflow-hidden rounded-lg border border-white/[0.08] bg-black">
                   {showThumb && thumb ? (

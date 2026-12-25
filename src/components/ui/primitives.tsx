@@ -1,4 +1,4 @@
-import { useState, type ButtonHTMLAttributes, type ReactNode } from "react";
+import { useEffect, useState, type ButtonHTMLAttributes, type ReactNode } from "react";
 import { PLATFORM_LABELS, type Platform } from "../../types/media";
 
 const PLATFORM_DOT_COLORS: Record<Platform, string> = {
@@ -42,9 +42,9 @@ interface ActionButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
 
 const BUTTON_VARIANTS: Record<ButtonVariant, string> = {
   primary:
-    "border border-neon-blue bg-neon-blue text-white font-semibold hover:brightness-110",
+    "border border-cta-fill bg-cta-fill text-white font-semibold hover:bg-cta-hover hover:border-cta-hover",
   secondary:
-    "border border-white/[0.1] bg-surface-2 text-slate-100 font-medium hover:border-white/25 hover:text-white",
+    "border border-white/15 bg-surface-2 text-slate-100 font-medium hover:border-white/25 hover:text-white",
   ghost:
     "border border-transparent bg-transparent text-slate-300 font-medium hover:bg-white/[0.06] hover:text-white",
   danger:
@@ -85,7 +85,7 @@ export function ToggleSwitch({ checked, onChange, label }: ToggleSwitchProps) {
       className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full border transition ${
         checked
           ? "border-neon-blue/60 bg-neon-blue/90"
-          : "border-white/15 bg-black"
+          : "border-white/25 bg-black"
       }`}
     >
       <span
@@ -109,6 +109,7 @@ interface SegmentedControlProps<T extends string | number> {
   value: T;
   onChange: (value: T) => void;
   mono?: boolean;
+  ariaLabel?: string;
 }
 
 export function SegmentedControl<T extends string | number>({
@@ -116,15 +117,21 @@ export function SegmentedControl<T extends string | number>({
   value,
   onChange,
   mono = false,
+  ariaLabel,
 }: SegmentedControlProps<T>) {
   return (
-    <div className="inline-flex flex-wrap items-center gap-1 rounded-xl border border-white/[0.08] bg-black p-1">
+    <div
+      role="group"
+      aria-label={ariaLabel}
+      className="inline-flex flex-wrap items-center gap-1 rounded-xl border border-white/[0.08] bg-black p-1"
+    >
       {options.map((opt) => {
         const active = opt.value === value;
         return (
           <button
             key={String(opt.value)}
             type="button"
+            aria-pressed={active}
             onClick={() => onChange(opt.value)}
             className={`rounded-lg px-2.5 py-1 text-xs transition ${
               mono ? "font-mono tabular-nums" : "font-medium"
@@ -145,6 +152,7 @@ export function SegmentedControl<T extends string | number>({
 interface ConfirmActionButtonProps {
   label: string;
   confirmLabel?: string;
+  ariaLabel?: string;
   icon?: ReactNode;
   onConfirm: () => void | Promise<void>;
   disabled?: boolean;
@@ -154,6 +162,7 @@ interface ConfirmActionButtonProps {
 export function ConfirmActionButton({
   label,
   confirmLabel = "Confirm?",
+  ariaLabel,
   icon,
   onConfirm,
   disabled = false,
@@ -161,15 +170,35 @@ export function ConfirmActionButton({
 }: ConfirmActionButtonProps) {
   const [armed, setArmed] = useState(false);
 
+  useEffect(() => {
+    if (!armed) return;
+    const timeoutId = window.setTimeout(() => {
+      setArmed(false);
+    }, 4000);
+    return () => window.clearTimeout(timeoutId);
+  }, [armed]);
+
   if (armed) {
     return (
       <button
         type="button"
         disabled={disabled}
+        aria-label={confirmLabel}
         onClick={(e) => {
           e.stopPropagation();
           setArmed(false);
           void onConfirm();
+        }}
+        onKeyDown={(e) => {
+          if (e.key === "Escape") {
+            e.stopPropagation();
+            setArmed(false);
+          }
+        }}
+        onBlur={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget)) {
+            setArmed(false);
+          }
         }}
         onMouseLeave={() => setArmed(false)}
         className={`inline-flex items-center gap-1 rounded-lg border border-rose-500/50 bg-rose-500/20 font-semibold text-rose-200 transition hover:bg-rose-500/30 ${
@@ -185,6 +214,7 @@ export function ConfirmActionButton({
     <button
       type="button"
       disabled={disabled}
+      aria-label={ariaLabel ?? label}
       onClick={(e) => {
         e.stopPropagation();
         setArmed(true);

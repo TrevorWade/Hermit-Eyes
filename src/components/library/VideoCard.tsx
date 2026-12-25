@@ -60,7 +60,7 @@ export function VideoCard({ video, onPlay }: VideoCardProps) {
             onPlay();
           }
         }}
-        className="relative aspect-[9/16] w-full cursor-pointer overflow-hidden bg-black focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-neon-blue"
+        className="relative aspect-[9/16] w-full cursor-pointer overflow-hidden bg-black focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-neon-blue"
       >
         {showThumb && thumbSrc ? (
           <img
@@ -141,7 +141,7 @@ export function VideoCard({ video, onPlay }: VideoCardProps) {
           <button
             type="button"
             onClick={onPlay}
-            className="line-clamp-2 w-full text-left text-xs font-medium leading-snug text-slate-100 transition-colors hover:text-neon-blue focus-visible:text-neon-blue focus-visible:outline-none"
+            className="line-clamp-2 w-full text-left text-xs font-medium leading-snug text-slate-100 transition-colors hover:text-neon-blue focus-visible:text-neon-blue"
           >
             {displayTitle}
           </button>
