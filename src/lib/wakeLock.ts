@@ -11,12 +11,14 @@ declare global {
 
 let webWakeLockSentinel: WakeLockSentinel | null = null;
 let lastRequestedState = false;
+let requestGen = 0;
 
 export async function setPlaybackWakeLock(active: boolean): Promise<void> {
   if (lastRequestedState === active) {
     return;
   }
   lastRequestedState = active;
+  const gen = ++requestGen;
 
   try {
     window.HermitAndroid?.setKeepScreenOn?.(active);
@@ -32,9 +34,16 @@ export async function setPlaybackWakeLock(active: boolean): Promise<void> {
         "wakeLock" in navigator &&
         navigator.wakeLock?.request
       ) {
-        webWakeLockSentinel = await navigator.wakeLock.request("screen");
-        webWakeLockSentinel.addEventListener("release", () => {
-          webWakeLockSentinel = null;
+        const sentinel = await navigator.wakeLock.request("screen");
+        if (!lastRequestedState || gen !== requestGen) {
+          await sentinel.release();
+          return;
+        }
+        webWakeLockSentinel = sentinel;
+        sentinel.addEventListener("release", () => {
+          if (webWakeLockSentinel === sentinel) {
+            webWakeLockSentinel = null;
+          }
         });
       }
     } else if (webWakeLockSentinel) {

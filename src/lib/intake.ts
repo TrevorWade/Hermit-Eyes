@@ -40,12 +40,12 @@ function hostMatches(host: string, domain: string): boolean {
   return host === domain || host.endsWith(`.${domain}`);
 }
 
-export function extractFirstHttpUrl(raw: string): string | null {
-  const match = raw.match(URL_REGEX);
-  if (!match) return null;
-  const cleaned = match[0].replace(TRAILING_PUNCT, "");
+export function safeExternalUrl(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
   try {
-    const parsed = new URL(cleaned);
+    const parsed = new URL(trimmed);
     if (parsed.protocol === "http:" || parsed.protocol === "https:") {
       return parsed.toString();
     }
@@ -53,6 +53,39 @@ export function extractFirstHttpUrl(raw: string): string | null {
     return null;
   }
   return null;
+}
+
+export function normalizeComparableUrl(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  try {
+    const parsed = new URL(trimmed);
+    parsed.hash = "";
+    for (const key of Array.from(parsed.searchParams.keys())) {
+      const lower = key.toLowerCase();
+      if (
+        lower.startsWith("utm_") ||
+        lower === "si" ||
+        lower === "fbclid" ||
+        lower === "igshid"
+      ) {
+        parsed.searchParams.delete(key);
+      }
+    }
+    if (parsed.pathname.length > 1) {
+      parsed.pathname = parsed.pathname.replace(/\/+$/, "") || "/";
+    }
+    return parsed.toString();
+  } catch {
+    return trimmed;
+  }
+}
+
+export function extractFirstHttpUrl(raw: string): string | null {
+  const match = raw.match(URL_REGEX);
+  if (!match) return null;
+  const cleaned = match[0].replace(TRAILING_PUNCT, "");
+  return safeExternalUrl(cleaned);
 }
 
 export function parseIncomingLink(raw: string): string | null {
@@ -67,7 +100,7 @@ export function parseIncomingLink(raw: string): string | null {
         parsed.searchParams.get("target") ??
         parsed.searchParams.get("u");
       if (param) {
-        return extractFirstHttpUrl(param) ?? param.trim();
+        return extractFirstHttpUrl(param);
       }
       const embedded = extractFirstHttpUrl(parsed.pathname + parsed.search);
       if (embedded) return embedded;
@@ -174,22 +207,34 @@ export class LinkIntakeCoordinator {
   async start(): Promise<void> {
     if (this.disposed) return;
 
-    const unlistenShare = await listen<SharedItem>(
-      "share-receiver://received",
-      (event) => {
-        const item = event.payload;
-        const candidate = item.extracted_url ?? item.raw_text;
-        this.emitCandidate("android_share_warm", candidate);
-      }
-    );
-    this.registerCleanup(unlistenShare);
+    try {
+      const unlistenShare = await listen<SharedItem>(
+        "share-receiver://received",
+        (event) => {
+          const item = event.payload;
+          const candidate = item.extracted_url ?? item.raw_text;
+          this.emitCandidate("android_share_warm", candidate);
+        }
+      );
+      this.registerCleanup(unlistenShare);
+    } catch {
+      // Event listener may be unavailable outside Tauri runtime.
+    }
 
-    const unlistenQuickAdd = await listen("quick-add://open", () => {
-      if (!this.disposed) {
-        this.onQuickAddOpen();
-      }
-    });
-    this.registerCleanup(unlistenQuickAdd);
+    if (this.disposed) return;
+
+    try {
+      const unlistenQuickAdd = await listen("quick-add://open", () => {
+        if (!this.disposed) {
+          this.onQuickAddOpen();
+        }
+      });
+      this.registerCleanup(unlistenQuickAdd);
+    } catch {
+      // Event listener may be unavailable outside Tauri runtime.
+    }
+
+    if (this.disposed) return;
 
     try {
       const unlistenDeepLink = await onOpenUrl((urls) => {
@@ -202,11 +247,14 @@ export class LinkIntakeCoordinator {
       // Deep link listener may be unavailable in non-Tauri browser preview.
     }
 
+    if (this.disposed) return;
+
     // Drain any pending cold-start Android share intents.
     try {
       const pending = await invoke<SharedItem[]>(
         "plugin:share-receiver|get_pending_shares"
       );
+      if (this.disposed) return;
       for (const item of pending) {
         const candidate = item.extracted_url ?? item.raw_text;
         this.emitCandidate("android_share_cold", candidate);
@@ -215,12 +263,16 @@ export class LinkIntakeCoordinator {
       // No-op outside Tauri or when unavailable.
     }
 
+    if (this.disposed) return;
+
     // Check cold-start deep links once per WebView session.
     try {
       const initialUrls = await getCurrent();
+      if (this.disposed) return;
       if (initialUrls && initialUrls.length > 0) {
         const consumed = getConsumedColdLinks();
         for (const rawUrl of initialUrls) {
+          if (this.disposed) return;
           if (consumed.has(rawUrl)) {
             continue;
           }
@@ -302,7 +354,7 @@ export function useLinkIntake(
       (event) => onLinkRef.current(event),
       () => onQuickAddRef.current()
     );
-    void coordinator.start();
+    void coordinator.start().catch(() => {});
     return () => {
       coordinator.dispose();
     };

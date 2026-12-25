@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { Bell, WifiOff, X } from "lucide-react";
 import { CollectionsView } from "./components/collections/CollectionsView";
 import { CollectionPickerModal } from "./components/common/CollectionPickerModal";
+import { ErrorBoundary } from "./components/common/ErrorBoundary";
 import { ToastHost } from "./components/common/ToastHost";
 import { HistoryView } from "./components/history/HistoryView";
 import { AppBannerHeader } from "./components/layout/AppBannerHeader";
@@ -15,6 +16,7 @@ import { SettingsView } from "./components/settings/SettingsView";
 import { PlatformTag } from "./components/ui/primitives";
 import {
   extractSupportedVideoUrl,
+  normalizeComparableUrl,
   readClipboardTextSafe,
   useLinkIntake,
   type IntakeEvent,
@@ -168,24 +170,46 @@ function App() {
     health.target_os !== "android" &&
     health.target_os !== "ios";
 
+  const dismissedClipboardUrlRef = useRef(dismissedClipboardUrl);
+  dismissedClipboardUrlRef.current = dismissedClipboardUrl;
+  const activeMediaRef = useRef(activeMedia);
+  activeMediaRef.current = activeMedia;
+
   useEffect(() => {
     if (!isDesktop || !settings.clipboard_auto_detect) {
       setClipboardOffer(null);
       return;
     }
 
+    let active = true;
+
     const inspectClipboard = async () => {
       try {
         const text = await readClipboardTextSafe();
+        if (!active) return;
         const detected = extractSupportedVideoUrl(text);
-        if (
-          detected &&
-          detected.url !== dismissedClipboardUrl &&
-          detected.url !== activeMedia?.original_url &&
-          detected.url !== activeMedia?.canonical_url
-        ) {
+        if (!detected) {
+          setClipboardOffer(null);
+          return;
+        }
+
+        const normalizedDetected = normalizeComparableUrl(detected.url);
+        const dismissed = dismissedClipboardUrlRef.current;
+        const original = activeMediaRef.current?.original_url;
+        const canonical = activeMediaRef.current?.canonical_url;
+
+        const matchesDismissed =
+          dismissed != null &&
+          normalizeComparableUrl(dismissed) === normalizedDetected;
+        const matchesActive =
+          (original != null &&
+            normalizeComparableUrl(original) === normalizedDetected) ||
+          (canonical != null &&
+            normalizeComparableUrl(canonical) === normalizedDetected);
+
+        if (!matchesDismissed && !matchesActive) {
           setClipboardOffer(detected);
-        } else if (!detected) {
+        } else {
           setClipboardOffer(null);
         }
       } catch {
@@ -193,19 +217,18 @@ function App() {
       }
     };
 
+    void inspectClipboard();
+
     const onFocus = () => {
       void inspectClipboard();
     };
 
     window.addEventListener("focus", onFocus);
-    return () => window.removeEventListener("focus", onFocus);
-  }, [
-    isDesktop,
-    settings.clipboard_auto_detect,
-    dismissedClipboardUrl,
-    activeMedia?.original_url,
-    activeMedia?.canonical_url,
-  ]);
+    return () => {
+      active = false;
+      window.removeEventListener("focus", onFocus);
+    };
+  }, [isDesktop, settings.clipboard_auto_detect]);
 
   return (
     <div className="flex min-h-screen w-full overflow-x-hidden bg-black text-slate-100">
@@ -285,11 +308,16 @@ function App() {
         )}
 
         <main className="safe-px flex min-w-0 flex-1 flex-col">
-          {activeView === "feed" && <VerticalFeedPlayer />}
-          {activeView === "library" && <LibraryView />}
-          {activeView === "collections" && <CollectionsView />}
-          {activeView === "history" && <HistoryView />}
-          {activeView === "settings" && <SettingsView />}
+          <ErrorBoundary
+            key={activeView}
+            fallbackTitle="Unable to display this view"
+          >
+            {activeView === "feed" && <VerticalFeedPlayer />}
+            {activeView === "library" && <LibraryView />}
+            {activeView === "collections" && <CollectionsView />}
+            {activeView === "history" && <HistoryView />}
+            {activeView === "settings" && <SettingsView />}
+          </ErrorBoundary>
         </main>
       </div>
 
