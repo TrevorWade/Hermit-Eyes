@@ -1,19 +1,39 @@
 import { invoke } from "@tauri-apps/api/core";
-import type {
-  AppSettings,
-  AppSettingsPatch,
-  CacheStats,
-  ClearCacheResult,
-  Collection,
-  CollectionSummary,
-  Platform,
-  ResolvedMedia,
-  VideoCaptionsResponse,
-  VideoListFilter,
-  VideoRecord,
-  VideoSort,
-  WatchHistoryEntry,
+import {
+  PAGE_SIZE,
+  type ApiError,
+  type AppSettings,
+  type AppSettingsPatch,
+  type CacheStats,
+  type ClearCacheResult,
+  type Collection,
+  type CollectionSummary,
+  type Platform,
+  type ResolvedMedia,
+  type VideoCaptionsResponse,
+  type VideoListFilter,
+  type VideoRecord,
+  type VideoSort,
+  type WatchHistoryEntry,
 } from "../types/media";
+
+export function isApiError(err: unknown): err is ApiError {
+  return (
+    typeof err === "object" &&
+    err !== null &&
+    "code" in err &&
+    "message" in err &&
+    typeof (err as { code: unknown }).code === "string" &&
+    typeof (err as { message: unknown }).message === "string"
+  );
+}
+
+export function formatApiError(err: unknown): string {
+  if (isApiError(err)) {
+    return err.message.trim() || err.code;
+  }
+  return String(err).trim();
+}
 
 export interface AppHealth {
   app_name: string;
@@ -44,7 +64,7 @@ export const api = {
   listVideos: (
     filter: VideoListFilter | null,
     sort: VideoSort | null,
-    limit = 200,
+    limit = PAGE_SIZE,
     offset = 0
   ) =>
     invoke<VideoRecord[]>("list_videos", {
@@ -54,20 +74,21 @@ export const api = {
       offset,
     }),
 
-  getVideo: (videoId: string) =>
-    invoke<VideoRecord | null>("get_video", { videoId }),
-
   searchVideosFts: (
     query: string,
     platformFilter: Platform | null,
     offlineOnly: boolean,
-    limit = 200
+    collectionId?: string | null,
+    limit = PAGE_SIZE,
+    offset = 0
   ) =>
     invoke<VideoRecord[]>("search_videos_fts", {
       query,
       platformFilter,
+      collectionId: collectionId ?? null,
       offlineOnly,
       limit,
+      offset,
     }),
 
   updateVideoProgress: (
@@ -118,9 +139,6 @@ export const api = {
 
   setVideoCollections: (videoId: string, collectionIds: string[]) =>
     invoke<string[]>("set_video_collections", { videoId, collectionIds }),
-
-  getVideoCollections: (videoId: string) =>
-    invoke<Collection[]>("get_video_collections", { videoId }),
 
   listWatchHistory: (limit = 100, offset = 0) =>
     invoke<WatchHistoryEntry[]>("list_watch_history", { limit, offset }),

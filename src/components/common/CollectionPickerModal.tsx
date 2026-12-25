@@ -5,27 +5,33 @@ import { useAppStore } from "../../stores/useAppStore";
 export function CollectionPickerModal() {
   const videoId = useAppStore((s) => s.collectionPickerVideoId);
   const setVideoId = useAppStore((s) => s.setCollectionPickerVideoId);
-  const videos = useAppStore((s) => s.videos);
+  const videosById = useAppStore((s) => s.videosById);
   const activeMedia = useAppStore((s) => s.activeMedia);
   const collections = useAppStore((s) => s.collections);
   const saveVideoCollections = useAppStore((s) => s.saveVideoCollections);
   const createCollection = useAppStore((s) => s.createCollection);
 
-  const targetVideo =
-    videos.find((v) => v.id === videoId) ??
-    (activeMedia?.id === videoId ? activeMedia : null);
+  const targetVideo = videoId
+    ? videosById[videoId] ??
+      (activeMedia?.id === videoId ? activeMedia : null)
+    : null;
 
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [newName, setNewName] = useState("");
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
-    if (targetVideo) {
-      setSelectedIds(targetVideo.collection_ids ?? []);
-    } else {
+    if (!videoId) {
       setSelectedIds([]);
+      return;
     }
-  }, [videoId, targetVideo]);
+    const state = useAppStore.getState();
+    const initial =
+      state.videosById[videoId] ??
+      state.videos.find((v) => v.id === videoId) ??
+      (state.activeMedia?.id === videoId ? state.activeMedia : null);
+    setSelectedIds(initial?.collection_ids ?? []);
+  }, [videoId]);
 
   if (!videoId || !targetVideo) return null;
 
@@ -38,15 +44,19 @@ export function CollectionPickerModal() {
   const handleQuickCreate = async (e: FormEvent) => {
     e.preventDefault();
     if (!newName.trim()) return;
-    await createCollection(newName.trim(), "#A855F7");
-    setNewName("");
+    const created = await createCollection(newName.trim(), "#A855F7");
+    if (created) {
+      setNewName("");
+    }
   };
 
   const handleSave = async () => {
     setSaving(true);
-    await saveVideoCollections(videoId, selectedIds);
+    const ok = await saveVideoCollections(videoId, selectedIds);
     setSaving(false);
-    setVideoId(null);
+    if (ok) {
+      setVideoId(null);
+    }
   };
 
   return (

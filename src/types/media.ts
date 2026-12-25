@@ -153,11 +153,12 @@ export interface ClearCacheResult {
   freed_bytes: number;
 }
 
-export interface EvictionReport {
-  evicted_video_ids: string[];
-  freed_bytes: number;
-  remaining_bytes: number;
+export interface ApiError {
+  code: string;
+  message: string;
 }
+
+export const PAGE_SIZE = 200;
 
 export interface AppSettings {
   offline_cache_cap_mb: number;
@@ -180,11 +181,4 @@ export const PLATFORM_LABELS: Record<Platform, string> = {
   instagram: "Instagram",
   youtube_shorts: "YouTube Shorts",
   facebook_reels: "Facebook Reels",
-};
-
-export const PLATFORM_BADGE_CLASSES: Record<Platform, string> = {
-  tiktok: "border-neon-pink/40 bg-neon-pink/15 text-pink-200",
-  instagram: "border-neon-violet/40 bg-neon-violet/15 text-purple-200",
-  youtube_shorts: "border-rose-500/40 bg-rose-500/15 text-rose-200",
-  facebook_reels: "border-neon-blue/40 bg-neon-blue/15 text-sky-200",
 };

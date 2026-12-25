@@ -1,16 +1,18 @@
 import { create } from "zustand";
-import { api, type AppHealth } from "../lib/api";
-import type {
-  AppSettings,
-  AppSettingsPatch,
-  CacheProgressEvent,
-  CacheStats,
-  CollectionSummary,
-  Platform,
-  ResolvedMedia,
-  VideoRecord,
-  VideoSort,
-  WatchHistoryEntry,
+import { api, formatApiError, isApiError, type AppHealth } from "../lib/api";
+import {
+  PAGE_SIZE,
+  type AppSettings,
+  type AppSettingsPatch,
+  type CacheProgressEvent,
+  type CacheStats,
+  type Collection,
+  type CollectionSummary,
+  type Platform,
+  type ResolvedMedia,
+  type VideoRecord,
+  type VideoSort,
+  type WatchHistoryEntry,
 } from "../types/media";
 
 export type AppView =
@@ -76,7 +78,47 @@ function classifyResolveError(err: unknown): {
   category: ResolveErrorCategory;
   message: string;
 } {
-  const raw = String(err).trim();
+  if (isApiError(err)) {
+    const message = err.message.trim();
+    switch (err.code) {
+      case "invalid_url":
+      case "unsupported_platform":
+        return {
+          category: "invalid",
+          message:
+            message ||
+            "Unsupported or invalid video link. Copy a TikTok, Instagram, YouTube Shorts, or Facebook Reels URL.",
+        };
+      case "offline":
+        return {
+          category: "offline",
+          message:
+            message ||
+            "You appear to be offline or the platform could not be reached. Open Library to watch offline-saved videos.",
+        };
+      case "private":
+        return {
+          category: "private",
+          message:
+            message ||
+            "This video appears private, removed, or unavailable without login.",
+        };
+      case "rate_limited":
+        return {
+          category: "rate_limit",
+          message:
+            message ||
+            "The platform temporarily rate-limited this request. Wait a moment and try again.",
+        };
+      default:
+        return {
+          category: "generic",
+          message: message || "Could not load this video link.",
+        };
+    }
+  }
+
+  const raw = formatApiError(err);
   const lower = raw.toLowerCase();
   if (
     lower.includes("no valid http/https url") ||
@@ -126,7 +168,57 @@ function classifyResolveError(err: unknown): {
   };
 }
 
+function detectTauriRuntime(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+function mergeVideosIntoCache(
+  cache: Record<string, VideoRecord>,
+  records: VideoRecord[]
+): Record<string, VideoRecord> {
+  if (records.length === 0) return cache;
+  const next = { ...cache };
+  for (const record of records) {
+    next[record.id] = record;
+  }
+  return next;
+}
+
+function resolvedMediaToRecord(
+  media: ResolvedMedia,
+  existing?: VideoRecord
+): VideoRecord {
+  return {
+    id: media.id,
+    platform: media.platform,
+    original_url: media.original_url,
+    canonical_url: media.canonical_url,
+    platform_video_id: media.platform_video_id,
+    title: media.title,
+    author_name: media.author_name,
+    author_handle: media.author_handle,
+    notes: media.notes,
+    thumbnail_url: media.thumbnail_url,
+    local_thumbnail_path: media.local_thumbnail_path,
+    local_thumbnail_url: media.local_thumbnail_url,
+    duration_secs: media.duration_secs,
+    embed_url: media.embed_url,
+    local_video_path: existing?.local_video_path ?? null,
+    is_cached_offline: media.is_cached_offline,
+    cached_file_size_bytes: media.cached_file_size_bytes,
+    last_position_secs: media.last_position_secs,
+    watch_count: media.watch_count,
+    created_at: media.created_at,
+    last_watched_at: media.last_watched_at,
+    cached_at: existing?.cached_at ?? null,
+    last_accessed_at: existing?.last_accessed_at ?? null,
+    collection_ids: media.collection_ids,
+  };
+}
+
 let sessionRequestCounter = 0;
+let libraryRequestCounter = 0;
+const toastTimers = new Map<string, number>();
 
 interface AppState {
   activeView: AppView;
@@ -138,6 +230,11 @@ interface AppState {
   lastResolveError: ResolveErrorInfo | null;
 
   videos: VideoRecord[];
+  videosById: Record<string, VideoRecord>;
+  hasMoreVideos: boolean;
+  historyDirty: boolean;
+  isTauriRuntime: boolean;
+  bootstrapError: string | null;
   libraryLoading: boolean;
   searchQuery: string;
   platformFilter: Platform | null;
@@ -188,6 +285,8 @@ interface AppState {
 
   bootstrap: () => Promise<void>;
   refreshLibrary: () => Promise<void>;
+  loadMoreVideos: () => Promise<void>;
+  upsertVideosInCache: (records: VideoRecord[]) => void;
   refreshCollections: () => Promise<void>;
   refreshHistory: () => Promise<void>;
   refreshCacheStats: () => Promise<void>;
@@ -214,31 +313,57 @@ interface AppState {
     positionSecs: number,
     completed: boolean
   ) => Promise<void>;
-  saveVideoNotes: (videoId: string, notes: string) => Promise<void>;
+  saveVideoNotes: (videoId: string, notes: string) => Promise<boolean>;
   saveVideoCollections: (
     videoId: string,
     collectionIds: string[]
-  ) => Promise<void>;
+  ) => Promise<boolean>;
   removeVideo: (videoId: string) => Promise<void>;
 
   createCollection: (
     name: string,
     accentColor?: string | null,
     icon?: string | null
-  ) => Promise<void>;
+  ) => Promise<Collection | null>;
   renameCollection: (
     id: string,
     name: string,
     accentColor?: string | null
-  ) => Promise<void>;
+  ) => Promise<boolean>;
   deleteCollection: (id: string) => Promise<void>;
 
   clearWatchHistory: () => Promise<void>;
   clearOfflineCache: () => Promise<void>;
-  patchSettings: (patch: AppSettingsPatch) => Promise<void>;
+  patchSettings: (patch: AppSettingsPatch) => Promise<boolean>;
 }
 
-export const useAppStore = create<AppState>((set, get) => ({
+export const useAppStore = create<AppState>((set, get) => {
+  const fetchPlaybackSession = async (
+    videoId: string
+  ): Promise<"ok" | "error" | "stale"> => {
+    const reqId = ++sessionRequestCounter;
+    set({ sessionLoading: true });
+    try {
+      const media = await api.getPlaybackSession(videoId);
+      if (reqId !== sessionRequestCounter) return "stale";
+      set((state) => ({
+        activeMedia: media,
+        sessionLoading: false,
+        videosById: {
+          ...state.videosById,
+          [media.id]: resolvedMediaToRecord(media, state.videosById[media.id]),
+        },
+      }));
+      return "ok";
+    } catch (err) {
+      if (reqId !== sessionRequestCounter) return "stale";
+      set({ sessionLoading: false });
+      get().pushToast(`Failed to open video: ${formatApiError(err)}`, "error");
+      return "error";
+    }
+  };
+
+  return {
   activeView: "feed",
   health: null,
   sidebarCollapsed: false,
@@ -248,6 +373,11 @@ export const useAppStore = create<AppState>((set, get) => ({
   lastResolveError: null,
 
   videos: [],
+  videosById: {},
+  hasMoreVideos: false,
+  historyDirty: false,
+  isTauriRuntime: detectTauriRuntime(),
+  bootstrapError: null,
   libraryLoading: false,
   searchQuery: "",
   platformFilter: null,
@@ -274,7 +404,12 @@ export const useAppStore = create<AppState>((set, get) => ({
   muted: false,
   captionsEnabled: readCaptionsPreference(),
 
-  setActiveView: (activeView) => set({ activeView }),
+  setActiveView: (activeView) => {
+    set({ activeView });
+    if (activeView === "history" && get().historyDirty) {
+      void get().refreshHistory();
+    }
+  },
   setSidebarCollapsed: (sidebarCollapsed) => set({ sidebarCollapsed }),
   setQuickAddOpen: (quickAddOpen) => set({ quickAddOpen }),
   setCollectionPickerVideoId: (collectionPickerVideoId) =>
@@ -298,33 +433,76 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   pushToast: (message, tone = "info") => {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-    set((state) => ({
-      toasts: [...state.toasts.slice(-3), { id, message, tone }],
-    }));
-    window.setTimeout(() => {
+    set((state) => {
+      const kept = state.toasts.slice(-3);
+      const keptIds = new Set(kept.map((t) => t.id));
+      for (const old of state.toasts) {
+        if (!keptIds.has(old.id)) {
+          const oldTimer = toastTimers.get(old.id);
+          if (oldTimer !== undefined) {
+            window.clearTimeout(oldTimer);
+            toastTimers.delete(old.id);
+          }
+        }
+      }
+      return {
+        toasts: [...kept, { id, message, tone }],
+      };
+    });
+    const timerId = window.setTimeout(() => {
+      toastTimers.delete(id);
       get().dismissToast(id);
     }, 4200);
+    toastTimers.set(id, timerId);
   },
 
-  dismissToast: (id) =>
+  dismissToast: (id) => {
+    const timerId = toastTimers.get(id);
+    if (timerId !== undefined) {
+      window.clearTimeout(timerId);
+      toastTimers.delete(id);
+    }
     set((state) => ({
       toasts: state.toasts.filter((t) => t.id !== id),
-    })),
+    }));
+  },
 
   clearResolveError: () => set({ lastResolveError: null }),
 
   bootstrap: async () => {
+    const isTauriRuntime = detectTauriRuntime();
+    set({ isTauriRuntime, bootstrapError: null });
     try {
-      const [health, settings, collections, cacheStats, watchHistory] =
-        await Promise.all([
-          api.health().catch(() => null),
-          api.getSettings().catch(() => DEFAULT_SETTINGS),
-          api.listCollections().catch(() => []),
-          api.getCacheStats().catch(() => null),
-          api.listWatchHistory(100, 0).catch(() => []),
+      const [healthRes, settingsRes, collectionsRes, cacheStatsRes, historyRes] =
+        await Promise.allSettled([
+          api.health(),
+          api.getSettings(),
+          api.listCollections(),
+          api.getCacheStats(),
+          api.listWatchHistory(100, 0),
         ]);
 
-      set({
+      const firstRejected = [
+        healthRes,
+        settingsRes,
+        collectionsRes,
+        cacheStatsRes,
+        historyRes,
+      ].find((res): res is PromiseRejectedResult => res.status === "rejected");
+
+      const health = healthRes.status === "fulfilled" ? healthRes.value : null;
+      const settings =
+        settingsRes.status === "fulfilled"
+          ? settingsRes.value
+          : DEFAULT_SETTINGS;
+      const collections =
+        collectionsRes.status === "fulfilled" ? collectionsRes.value : [];
+      const cacheStats =
+        cacheStatsRes.status === "fulfilled" ? cacheStatsRes.value : null;
+      const watchHistory =
+        historyRes.status === "fulfilled" ? historyRes.value : [];
+
+      set((state) => ({
         health,
         settings,
         autoAdvance: settings.auto_advance,
@@ -332,15 +510,34 @@ export const useAppStore = create<AppState>((set, get) => ({
         collections,
         cacheStats,
         watchHistory,
-      });
+        historyDirty: false,
+        videosById: mergeVideosIntoCache(
+          state.videosById,
+          watchHistory.map((h) => h.video)
+        ),
+        bootstrapError:
+          isTauriRuntime && firstRejected
+            ? formatApiError(firstRejected.reason)
+            : null,
+      }));
 
       await get().refreshLibrary();
-    } catch {
-      // Running outside Tauri or initial load error is handled gracefully.
+    } catch (err) {
+      if (isTauriRuntime) {
+        set({ bootstrapError: formatApiError(err) });
+      }
     }
   },
 
+  upsertVideosInCache: (records) => {
+    if (records.length === 0) return;
+    set((state) => ({
+      videosById: mergeVideosIntoCache(state.videosById, records),
+    }));
+  },
+
   refreshLibrary: async () => {
+    const reqId = ++libraryRequestCounter;
     const { searchQuery, platformFilter, offlineOnly, activeCollectionId, sort } =
       get();
     set({ libraryLoading: true });
@@ -351,7 +548,9 @@ export const useAppStore = create<AppState>((set, get) => ({
             trimmed,
             platformFilter,
             offlineOnly,
-            200
+            activeCollectionId,
+            PAGE_SIZE,
+            0
           )
         : await api.listVideos(
             {
@@ -360,21 +559,82 @@ export const useAppStore = create<AppState>((set, get) => ({
               offline_only: offlineOnly,
             },
             sort,
-            200,
+            PAGE_SIZE,
             0
           );
 
-      const filtered =
-        trimmed && activeCollectionId
-          ? videos.filter((v) =>
-              v.collection_ids.includes(activeCollectionId)
-            )
-          : videos;
-
-      set({ videos: filtered, libraryLoading: false });
+      if (reqId !== libraryRequestCounter) return;
+      set((state) => ({
+        videos,
+        videosById: mergeVideosIntoCache(state.videosById, videos),
+        hasMoreVideos: videos.length === PAGE_SIZE,
+        libraryLoading: false,
+      }));
     } catch (err) {
+      if (reqId !== libraryRequestCounter) return;
       set({ libraryLoading: false });
-      get().pushToast(`Library load failed: ${String(err)}`, "error");
+      get().pushToast(`Library load failed: ${formatApiError(err)}`, "error");
+    }
+  },
+
+  loadMoreVideos: async () => {
+    const {
+      libraryLoading,
+      hasMoreVideos,
+      videos,
+      searchQuery,
+      platformFilter,
+      offlineOnly,
+      activeCollectionId,
+      sort,
+    } = get();
+    if (libraryLoading || !hasMoreVideos) return;
+    const reqId = ++libraryRequestCounter;
+    const offset = videos.length;
+    set({ libraryLoading: true });
+    try {
+      const trimmed = searchQuery.trim();
+      const page = trimmed
+        ? await api.searchVideosFts(
+            trimmed,
+            platformFilter,
+            offlineOnly,
+            activeCollectionId,
+            PAGE_SIZE,
+            offset
+          )
+        : await api.listVideos(
+            {
+              platform: platformFilter,
+              collection_id: activeCollectionId,
+              offline_only: offlineOnly,
+            },
+            sort,
+            PAGE_SIZE,
+            offset
+          );
+
+      if (reqId !== libraryRequestCounter) return;
+      set((state) => {
+        const seen = new Set(state.videos.map((v) => v.id));
+        const mergedVideos = [...state.videos];
+        for (const item of page) {
+          if (!seen.has(item.id)) {
+            seen.add(item.id);
+            mergedVideos.push(item);
+          }
+        }
+        return {
+          videos: mergedVideos,
+          videosById: mergeVideosIntoCache(state.videosById, page),
+          hasMoreVideos: page.length === PAGE_SIZE,
+          libraryLoading: false,
+        };
+      });
+    } catch (err) {
+      if (reqId !== libraryRequestCounter) return;
+      set({ libraryLoading: false });
+      get().pushToast(`Library load failed: ${formatApiError(err)}`, "error");
     }
   },
 
@@ -383,16 +643,23 @@ export const useAppStore = create<AppState>((set, get) => ({
       const collections = await api.listCollections();
       set({ collections });
     } catch (err) {
-      get().pushToast(`Collections error: ${String(err)}`, "error");
+      get().pushToast(`Collections error: ${formatApiError(err)}`, "error");
     }
   },
 
   refreshHistory: async () => {
     try {
       const watchHistory = await api.listWatchHistory(100, 0);
-      set({ watchHistory });
+      set((state) => ({
+        watchHistory,
+        historyDirty: false,
+        videosById: mergeVideosIntoCache(
+          state.videosById,
+          watchHistory.map((h) => h.video)
+        ),
+      }));
     } catch (err) {
-      get().pushToast(`History error: ${String(err)}`, "error");
+      get().pushToast(`History error: ${formatApiError(err)}`, "error");
     }
   },
 
@@ -412,10 +679,22 @@ export const useAppStore = create<AppState>((set, get) => ({
       return null;
     }
 
+    const reqId = ++sessionRequestCounter;
     set({ resolvingUrl: true, lastResolveError: null });
     try {
       const media = await api.resolveAndSaveUrl(trimmed);
-      set({
+      if (reqId !== sessionRequestCounter) {
+        set((state) => ({
+          resolvingUrl: false,
+          videosById: {
+            ...state.videosById,
+            [media.id]: resolvedMediaToRecord(media, state.videosById[media.id]),
+          },
+        }));
+        return null;
+      }
+
+      set((state) => ({
         resolvingUrl: false,
         quickAddOpen: false,
         lastResolveError: null,
@@ -424,7 +703,11 @@ export const useAppStore = create<AppState>((set, get) => ({
         queueIds: [media.id],
         queueIndex: 0,
         queueLabel: sourceLabel ? `${sourceLabel} Video` : "Single Video",
-      });
+        videosById: {
+          ...state.videosById,
+          [media.id]: resolvedMediaToRecord(media, state.videosById[media.id]),
+        },
+      }));
 
       await Promise.all([
         get().refreshLibrary(),
@@ -442,6 +725,10 @@ export const useAppStore = create<AppState>((set, get) => ({
       );
       return media;
     } catch (err) {
+      if (reqId !== sessionRequestCounter) {
+        set({ resolvingUrl: false });
+        return null;
+      }
       const classified = classifyResolveError(err);
       set({
         resolvingUrl: false,
@@ -457,21 +744,17 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   loadSessionForVideo: async (videoId) => {
-    const reqId = ++sessionRequestCounter;
-    set({ sessionLoading: true });
-    try {
-      const media = await api.getPlaybackSession(videoId);
-      if (reqId !== sessionRequestCounter) return;
-      set({ activeMedia: media, sessionLoading: false });
-    } catch (err) {
-      if (reqId !== sessionRequestCounter) return;
-      set({ sessionLoading: false });
-      get().pushToast(`Failed to open video: ${String(err)}`, "error");
-    }
+    await fetchPlaybackSession(videoId);
   },
 
   playFromQueue: async (videoIds, startIndex, label = "Feed") => {
     if (videoIds.length === 0) return;
+    const prev = {
+      queueIds: get().queueIds,
+      queueIndex: get().queueIndex,
+      queueLabel: get().queueLabel,
+      activeView: get().activeView,
+    };
     const boundedIndex = Math.max(0, Math.min(startIndex, videoIds.length - 1));
     const targetId = videoIds[boundedIndex];
     set({
@@ -480,7 +763,10 @@ export const useAppStore = create<AppState>((set, get) => ({
       queueLabel: label,
       activeView: "feed",
     });
-    await get().loadSessionForVideo(targetId);
+    const outcome = await fetchPlaybackSession(targetId);
+    if (outcome === "error") {
+      set(prev);
+    }
   },
 
   playNext: async () => {
@@ -490,17 +776,25 @@ export const useAppStore = create<AppState>((set, get) => ({
       get().pushToast("Reached the end of the queue.", "info");
       return;
     }
+    const prevIndex = queueIndex;
     const nextIdx = queueIndex + 1;
     set({ queueIndex: nextIdx });
-    await get().loadSessionForVideo(queueIds[nextIdx]);
+    const outcome = await fetchPlaybackSession(queueIds[nextIdx]);
+    if (outcome === "error") {
+      set({ queueIndex: prevIndex });
+    }
   },
 
   playPrev: async () => {
     const { queueIds, queueIndex } = get();
     if (queueIds.length === 0 || queueIndex <= 0) return;
+    const prevIndex = queueIndex;
     const prevIdx = queueIndex - 1;
     set({ queueIndex: prevIdx });
-    await get().loadSessionForVideo(queueIds[prevIdx]);
+    const outcome = await fetchPlaybackSession(queueIds[prevIdx]);
+    if (outcome === "error") {
+      set({ queueIndex: prevIndex });
+    }
   },
 
   playFirstAvailable: async () => {
@@ -517,26 +811,39 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   handleCacheProgressEvent: (evt) => {
-    set((state) => ({
-      downloadProgress: {
-        ...state.downloadProgress,
-        [evt.video_id]: evt,
-      },
-    }));
-
     if (evt.status === "completed") {
+      set((state) => {
+        const nextProgress = { ...state.downloadProgress };
+        delete nextProgress[evt.video_id];
+        return { downloadProgress: nextProgress };
+      });
       void Promise.all([get().refreshLibrary(), get().refreshCacheStats()]);
       get().pushToast("Saved video for offline playback.", "success");
-    } else if (evt.status === "failed" && evt.error) {
-      get().pushToast(`Offline download failed: ${evt.error}`, "error");
+    } else if (evt.status === "failed") {
+      set((state) => {
+        const nextProgress = { ...state.downloadProgress };
+        delete nextProgress[evt.video_id];
+        return { downloadProgress: nextProgress };
+      });
+      if (evt.error) {
+        get().pushToast(`Offline download failed: ${evt.error}`, "error");
+      }
+    } else {
+      set((state) => ({
+        downloadProgress: {
+          ...state.downloadProgress,
+          [evt.video_id]: evt,
+        },
+      }));
     }
   },
 
   toggleOffline: async (videoId) => {
-    const inVideos = get().videos.find((v) => v.id === videoId);
+    const knownVideo =
+      get().videosById[videoId] ?? get().videos.find((v) => v.id === videoId);
     const active = get().activeMedia;
     const isCached =
-      inVideos?.is_cached_offline ??
+      knownVideo?.is_cached_offline ??
       (active?.id === videoId ? active.is_cached_offline : false);
 
     if (isCached) {
@@ -548,6 +855,10 @@ export const useAppStore = create<AppState>((set, get) => ({
           return {
             downloadProgress: nextProgress,
             videos: state.videos.map((v) => (v.id === videoId ? updated : v)),
+            videosById: {
+              ...state.videosById,
+              [videoId]: updated,
+            },
           };
         });
         if (get().activeMedia?.id === videoId) {
@@ -556,7 +867,10 @@ export const useAppStore = create<AppState>((set, get) => ({
         await get().refreshCacheStats();
         get().pushToast("Removed offline file.", "info");
       } catch (err) {
-        get().pushToast(`Failed to remove offline copy: ${String(err)}`, "error");
+        get().pushToast(
+          `Failed to remove offline copy: ${formatApiError(err)}`,
+          "error"
+        );
       }
       return;
     }
@@ -566,10 +880,17 @@ export const useAppStore = create<AppState>((set, get) => ({
       set((state) => ({
         activeMedia:
           state.activeMedia?.id === videoId ? updatedMedia : state.activeMedia,
+        videosById: {
+          ...state.videosById,
+          [videoId]: resolvedMediaToRecord(
+            updatedMedia,
+            state.videosById[videoId]
+          ),
+        },
       }));
       await Promise.all([get().refreshLibrary(), get().refreshCacheStats()]);
     } catch (err) {
-      get().pushToast(String(err), "error");
+      get().pushToast(formatApiError(err), "error");
     }
   },
 
@@ -580,8 +901,13 @@ export const useAppStore = create<AppState>((set, get) => ({
         positionSecs,
         completed
       );
+      const isViewingHistory = get().activeView === "history";
       set((state) => ({
         videos: state.videos.map((v) => (v.id === videoId ? updated : v)),
+        videosById: {
+          ...state.videosById,
+          [videoId]: updated,
+        },
         activeMedia:
           state.activeMedia?.id === videoId
             ? {
@@ -591,8 +917,11 @@ export const useAppStore = create<AppState>((set, get) => ({
                 watch_count: updated.watch_count,
               }
             : state.activeMedia,
+        historyDirty: isViewingHistory ? state.historyDirty : true,
       }));
-      void get().refreshHistory();
+      if (isViewingHistory) {
+        void get().refreshHistory();
+      }
     } catch {
       // Non-fatal during background progress ticks.
     }
@@ -603,14 +932,20 @@ export const useAppStore = create<AppState>((set, get) => ({
       const updated = await api.updateVideoNotes(videoId, notes);
       set((state) => ({
         videos: state.videos.map((v) => (v.id === videoId ? updated : v)),
+        videosById: {
+          ...state.videosById,
+          [videoId]: updated,
+        },
         activeMedia:
           state.activeMedia?.id === videoId
             ? { ...state.activeMedia, notes: updated.notes }
             : state.activeMedia,
       }));
       get().pushToast("Notes saved.", "success");
+      return true;
     } catch (err) {
-      get().pushToast(`Failed to save notes: ${String(err)}`, "error");
+      get().pushToast(`Failed to save notes: ${formatApiError(err)}`, "error");
+      return false;
     }
   },
 
@@ -621,6 +956,15 @@ export const useAppStore = create<AppState>((set, get) => ({
         videos: state.videos.map((v) =>
           v.id === videoId ? { ...v, collection_ids: saved } : v
         ),
+        videosById: state.videosById[videoId]
+          ? {
+              ...state.videosById,
+              [videoId]: {
+                ...state.videosById[videoId],
+                collection_ids: saved,
+              },
+            }
+          : state.videosById,
         activeMedia:
           state.activeMedia?.id === videoId
             ? { ...state.activeMedia, collection_ids: saved }
@@ -631,8 +975,13 @@ export const useAppStore = create<AppState>((set, get) => ({
         await get().refreshLibrary();
       }
       get().pushToast("Updated collections.", "success");
+      return true;
     } catch (err) {
-      get().pushToast(`Collection update failed: ${String(err)}`, "error");
+      get().pushToast(
+        `Collection update failed: ${formatApiError(err)}`,
+        "error"
+      );
+      return false;
     }
   },
 
@@ -647,8 +996,11 @@ export const useAppStore = create<AppState>((set, get) => ({
           state.queueIndex,
           Math.max(0, nextQueue.length - 1)
         );
+        const nextVideosById = { ...state.videosById };
+        delete nextVideosById[videoId];
         return {
           videos: state.videos.filter((v) => v.id !== videoId),
+          videosById: nextVideosById,
           queueIds: nextQueue,
           queueIndex: nextIdx,
           activeMedia: wasActive ? null : state.activeMedia,
@@ -661,17 +1013,22 @@ export const useAppStore = create<AppState>((set, get) => ({
       ]);
       get().pushToast("Video removed from library.", "info");
     } catch (err) {
-      get().pushToast(`Delete failed: ${String(err)}`, "error");
+      get().pushToast(`Delete failed: ${formatApiError(err)}`, "error");
     }
   },
 
   createCollection: async (name, accentColor, icon) => {
     try {
-      await api.createCollection(name, accentColor, icon);
+      const created = await api.createCollection(name, accentColor, icon);
       await get().refreshCollections();
       get().pushToast(`Created collection "${name.trim()}".`, "success");
+      return created;
     } catch (err) {
-      get().pushToast(`Create collection failed: ${String(err)}`, "error");
+      get().pushToast(
+        `Create collection failed: ${formatApiError(err)}`,
+        "error"
+      );
+      return null;
     }
   },
 
@@ -680,8 +1037,10 @@ export const useAppStore = create<AppState>((set, get) => ({
       await api.renameCollection(id, name, accentColor, null);
       await get().refreshCollections();
       get().pushToast("Collection updated.", "success");
+      return true;
     } catch (err) {
-      get().pushToast(`Rename failed: ${String(err)}`, "error");
+      get().pushToast(`Rename failed: ${formatApiError(err)}`, "error");
+      return false;
     }
   },
 
@@ -695,17 +1054,20 @@ export const useAppStore = create<AppState>((set, get) => ({
       await Promise.all([get().refreshCollections(), get().refreshLibrary()]);
       get().pushToast("Collection deleted.", "info");
     } catch (err) {
-      get().pushToast(`Delete collection failed: ${String(err)}`, "error");
+      get().pushToast(
+        `Delete collection failed: ${formatApiError(err)}`,
+        "error"
+      );
     }
   },
 
   clearWatchHistory: async () => {
     try {
       await api.clearWatchHistory();
-      set({ watchHistory: [] });
+      set({ watchHistory: [], historyDirty: false });
       get().pushToast("Watch history cleared.", "info");
     } catch (err) {
-      get().pushToast(`Clear history failed: ${String(err)}`, "error");
+      get().pushToast(`Clear history failed: ${formatApiError(err)}`, "error");
     }
   },
 
@@ -722,7 +1084,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         "success"
       );
     } catch (err) {
-      get().pushToast(`Cache clear failed: ${String(err)}`, "error");
+      get().pushToast(`Cache clear failed: ${formatApiError(err)}`, "error");
     }
   },
 
@@ -740,10 +1102,21 @@ export const useAppStore = create<AppState>((set, get) => ({
             ? patch.default_playback_speed
             : state.playbackSpeed,
       }));
-      await Promise.all([get().refreshCacheStats(), get().refreshLibrary()]);
+      if (
+        "offline_cache_cap_mb" in patch &&
+        patch.offline_cache_cap_mb !== undefined
+      ) {
+        await Promise.all([get().refreshCacheStats(), get().refreshLibrary()]);
+      }
       get().pushToast("Settings saved.", "success");
+      return true;
     } catch (err) {
-      get().pushToast(`Failed to update settings: ${String(err)}`, "error");
+      get().pushToast(
+        `Failed to update settings: ${formatApiError(err)}`,
+        "error"
+      );
+      return false;
     }
   },
-}));
+};
+});

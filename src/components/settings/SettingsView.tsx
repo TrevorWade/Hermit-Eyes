@@ -137,8 +137,15 @@ export function SettingsView() {
             options={CACHE_CAP_OPTIONS}
             value={capMb}
             onChange={(nextCap) => {
+              const prevCap = capMb;
               setCapMb(nextCap);
-              void patchSettings({ offline_cache_cap_mb: nextCap });
+              void patchSettings({ offline_cache_cap_mb: nextCap }).then(
+                (ok) => {
+                  if (!ok) {
+                    setCapMb(prevCap);
+                  }
+                }
+              );
             }}
             mono
           />

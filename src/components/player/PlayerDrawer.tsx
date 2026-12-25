@@ -6,6 +6,7 @@ import {
   formatTime,
   hasValidDuration,
 } from "../../lib/format";
+import { useAppStore } from "../../stores/useAppStore";
 import {
   PLATFORM_LABELS,
   type CollectionSummary,
@@ -20,9 +21,9 @@ interface PlayerDrawerProps {
   queueIds: string[];
   queueIndex: number;
   queueLabel: string;
-  videos: VideoRecord[];
+  videos?: VideoRecord[];
   openOnMobile: boolean;
-  onSaveNotes: (videoId: string, notes: string) => Promise<void>;
+  onSaveNotes: (videoId: string, notes: string) => Promise<boolean | void>;
   onSelectQueueIndex: (index: number) => void;
 }
 
@@ -32,25 +33,25 @@ export function PlayerDrawer({
   queueIds,
   queueIndex,
   queueLabel,
-  videos,
   openOnMobile,
   onSaveNotes,
   onSelectQueueIndex,
 }: PlayerDrawerProps) {
+  const videosById = useAppStore((s) => s.videosById);
   const [notesDraft, setNotesDraft] = useState(media.notes ?? "");
   const [savingNotes, setSavingNotes] = useState(false);
   const [showDiagnostics, setShowDiagnostics] = useState(false);
 
   useEffect(() => {
     setNotesDraft(media.notes ?? "");
-  }, [media.id]);
+  }, [media.id, media.notes]);
 
   const assignedCollections = collections.filter((col) =>
     media.collection_ids.includes(col.id)
   );
 
   const queuedVideos = queueIds
-    .map((id, idx) => ({ idx, video: videos.find((v) => v.id === id) }))
+    .map((id, idx) => ({ idx, video: videosById[id] }))
     .filter((entry): entry is { idx: number; video: VideoRecord } =>
       Boolean(entry.video)
     );

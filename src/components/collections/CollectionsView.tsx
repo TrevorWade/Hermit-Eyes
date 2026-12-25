@@ -9,7 +9,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { api } from "../../lib/api";
+import { api, formatApiError } from "../../lib/api";
 import { formatRelativeTime } from "../../lib/format";
 import { useAppStore } from "../../stores/useAppStore";
 import {
@@ -35,6 +35,7 @@ export function CollectionsView() {
   const setActiveCollectionId = useAppStore((s) => s.setActiveCollectionId);
   const setActiveView = useAppStore((s) => s.setActiveView);
   const refreshLibrary = useAppStore((s) => s.refreshLibrary);
+  const upsertVideosInCache = useAppStore((s) => s.upsertVideosInCache);
   const playFromQueue = useAppStore((s) => s.playFromQueue);
   const pushToast = useAppStore((s) => s.pushToast);
 
@@ -54,8 +55,10 @@ export function CollectionsView() {
     if (!trimmed || creating) return;
     setCreating(true);
     try {
-      await createCollection(trimmed, accentColor);
-      setName("");
+      const created = await createCollection(trimmed, accentColor);
+      if (created) {
+        setName("");
+      }
     } finally {
       setCreating(false);
     }
@@ -67,8 +70,10 @@ export function CollectionsView() {
     if (!trimmed || savingEdit) return;
     setSavingEdit(true);
     try {
-      await renameCollection(collectionId, trimmed, editingColor);
-      setEditingId(null);
+      const ok = await renameCollection(collectionId, trimmed, editingColor);
+      if (ok) {
+        setEditingId(null);
+      }
     } finally {
       setSavingEdit(false);
     }
@@ -91,13 +96,17 @@ export function CollectionsView() {
         pushToast(`"${collectionName}" has no videos yet.`, "info");
         return;
       }
+      upsertVideosInCache(items);
       await playFromQueue(
         items.map((v) => v.id),
         0,
         collectionName
       );
     } catch (err) {
-      pushToast(`Failed to start collection feed: ${String(err)}`, "error");
+      pushToast(
+        `Failed to start collection feed: ${formatApiError(err)}`,
+        "error"
+      );
     } finally {
       setLoadingFeedId(null);
     }
