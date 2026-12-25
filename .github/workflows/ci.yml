@@ -23,8 +23,14 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
+      - name: Lint frontend
+        run: npm run lint
+
       - name: TypeScript typecheck
         run: npx tsc --noEmit
+
+      - name: Run frontend unit tests
+        run: npm run test
 
       - name: Build frontend bundle
         run: npm run build
