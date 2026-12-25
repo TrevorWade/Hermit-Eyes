@@ -127,13 +127,20 @@ export function DirectVideoStage({
   const lastSavedProgressAtRef = useRef(0);
   const cycleCompletedRef = useRef(false);
   const prevTimeRef = useRef(0);
+  const isBufferingRef = useRef(false);
   const [isBuffering, setIsBuffering] = useState(false);
+
+  const setBuffering = (next: boolean) => {
+    if (isBufferingRef.current === next) return;
+    isBufferingRef.current = next;
+    setIsBuffering(next);
+  };
 
   useEffect(() => {
     cycleCompletedRef.current = false;
     prevTimeRef.current = 0;
     lastSavedProgressAtRef.current = 0;
-    setIsBuffering(false);
+    setBuffering(false);
   }, [media.id, reloadNonce]);
 
   const directModeLabel =
@@ -178,6 +185,9 @@ export function DirectVideoStage({
     const dur = video.duration;
     const hasValidDur = Number.isFinite(dur) && dur > 0;
     prevTimeRef.current = pos;
+    if (isBufferingRef.current && pos > prevPos) {
+      setBuffering(false);
+    }
     onSetCurrentTime(pos);
 
     if (hasValidDur) {
@@ -275,26 +285,30 @@ export function DirectVideoStage({
           onScheduleHide(1800);
         }}
         onPlaying={() => {
-          setIsBuffering(false);
+          setBuffering(false);
           onSetIsPlaying(true);
           onScheduleHide(1800);
         }}
-        onWaiting={() => setIsBuffering(true)}
-        onStalled={() => setIsBuffering(true)}
-        onCanPlay={() => setIsBuffering(false)}
+        onWaiting={() => setBuffering(true)}
+        onStalled={(e) => {
+          if (e.currentTarget.readyState < HTMLMediaElement.HAVE_FUTURE_DATA) {
+            setBuffering(true);
+          }
+        }}
+        onCanPlay={() => setBuffering(false)}
         onPause={() => {
-          setIsBuffering(false);
+          setBuffering(false);
           handlePause();
         }}
         onEnded={() => {
-          setIsBuffering(false);
+          setBuffering(false);
           handleEnded();
         }}
         onTimeUpdate={handleTimeUpdate}
         onLoadedMetadata={handleLoadedMetadata}
         onProgress={handleProgress}
         onError={() => {
-          setIsBuffering(false);
+          setBuffering(false);
           onVideoError();
         }}
         className="h-full w-full cursor-pointer bg-black object-contain"

@@ -116,7 +116,11 @@ export function PlayerControls({
       {captionsEnabled && activeCaptionText && (
         <div
           className={`pointer-events-none absolute inset-x-3 z-10 flex justify-center transition-all duration-200 ${
-            showOverlay ? "bottom-24" : "bottom-4"
+            showOverlay
+              ? captionsUnavailable
+                ? "bottom-36 md:bottom-28"
+                : "bottom-32 md:bottom-24"
+              : "bottom-4"
           }`}
         >
           <p className="max-w-[92%] whitespace-pre-line rounded-lg bg-black/80 px-3 py-1.5 text-center text-sm font-medium leading-snug text-white shadow-lg backdrop-blur-sm">
@@ -281,7 +285,7 @@ export function PlayerControls({
 
       <div
         data-no-swipe="true"
-        className={`absolute inset-x-0 bottom-0 z-20 space-y-2 bg-gradient-to-t from-black/90 via-black/65 to-transparent px-3.5 pb-3.5 pt-8 transition-opacity duration-200 ease-out ${
+        className={`absolute inset-x-0 bottom-0 z-20 space-y-2 bg-gradient-to-t from-black/90 via-black/65 to-transparent px-2 pb-3.5 pt-8 transition-opacity duration-200 ease-out sm:px-3.5 ${
           showOverlay
             ? "pointer-events-auto opacity-100"
             : "pointer-events-none opacity-0"
@@ -316,8 +320,8 @@ export function PlayerControls({
           />
         </div>
 
-        <div className="flex items-center justify-between gap-2 text-xs">
-          <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-1 text-xs sm:gap-2">
+          <div className="flex items-center gap-1 sm:gap-2">
             <button
               type="button"
               onClick={() => {
@@ -334,11 +338,12 @@ export function PlayerControls({
               )}
             </button>
             <span className="font-mono text-[11px] tabular-nums text-slate-300">
-              {formatTime(currentTime)} / {formatTime(duration)}
+              {formatTime(currentTime)}
+              <span className="hidden sm:inline"> / {formatTime(duration)}</span>
             </span>
           </div>
 
-          <div className="flex items-center gap-1.5">
+          <div className="flex items-center gap-1 sm:gap-1.5">
             <button
               type="button"
               onClick={() => {

@@ -119,4 +119,115 @@ describe("PlayerControls", () => {
       true
     );
   });
+
+  it("tightens bottom control bar for narrow mobile viewports and hides total duration", () => {
+    renderControls({ currentTime: 12, duration: 60 });
+
+    const playButton = screen.getByRole("button", { name: /^play$/i });
+    const row = playButton.parentElement?.parentElement;
+    const bar = row?.parentElement;
+
+    expect(bar?.className).toContain("px-2");
+    expect(bar?.className).toContain("sm:px-3.5");
+    expect(row?.className).toContain("flex-wrap");
+    expect(row?.className).toContain("gap-1");
+    expect(row?.className).toContain("sm:gap-2");
+
+    const totalDuration = screen.getByText(/\/ 1:00/);
+    expect(totalDuration.className).toContain("hidden");
+    expect(totalDuration.className).toContain("sm:inline");
+  });
+
+  it("offsets caption overlay above the enlarged seek bar when controls are visible", () => {
+    const { rerender } = render(
+      <PlayerControls
+        platform="tiktok"
+        modeLabel="DirectProxy"
+        isPlaying={false}
+        isRecovering={false}
+        sessionLoading={false}
+        controlsVisible={true}
+        menuOpen={false}
+        currentTime={12}
+        duration={60}
+        bufferedPct={50}
+        autoAdvance={false}
+        isSingleVideoQueue={false}
+        playbackSpeed={1}
+        muted={false}
+        volume={1}
+        captionsEnabled={true}
+        captionsLoading={false}
+        captionsUnavailable={false}
+        captionTracks={[]}
+        selectedCaptionTrackId={null}
+        activeCaptionText="Clear of controls"
+        onTogglePlayPause={vi.fn()}
+        onSeek={vi.fn()}
+        onToggleAutoAdvance={vi.fn()}
+        onCycleSpeed={vi.fn()}
+        onToggleMute={vi.fn()}
+        onVolumeChange={vi.fn()}
+        onToggleMenu={vi.fn()}
+        onCloseMenu={vi.fn()}
+        onUserActivity={vi.fn()}
+        onScrubStart={vi.fn()}
+        onScrubEnd={vi.fn()}
+        onToggleCaptions={vi.fn()}
+        onSelectCaptionTrack={vi.fn()}
+        onRetryDirect={vi.fn()}
+        onSwitchToEmbed={vi.fn()}
+      />
+    );
+
+    const getWrapper = () =>
+      screen.getByText("Clear of controls").parentElement;
+
+    expect(getWrapper()?.className).toContain("bottom-32");
+    expect(getWrapper()?.className).toContain("md:bottom-24");
+
+    rerender(
+      <PlayerControls
+        platform="tiktok"
+        modeLabel="DirectProxy"
+        isPlaying={false}
+        isRecovering={false}
+        sessionLoading={false}
+        controlsVisible={true}
+        menuOpen={false}
+        currentTime={12}
+        duration={60}
+        bufferedPct={50}
+        autoAdvance={false}
+        isSingleVideoQueue={false}
+        playbackSpeed={1}
+        muted={false}
+        volume={1}
+        captionsEnabled={true}
+        captionsLoading={false}
+        captionsUnavailable={true}
+        captionTracks={[]}
+        selectedCaptionTrackId={null}
+        activeCaptionText="Clear of controls"
+        onTogglePlayPause={vi.fn()}
+        onSeek={vi.fn()}
+        onToggleAutoAdvance={vi.fn()}
+        onCycleSpeed={vi.fn()}
+        onToggleMute={vi.fn()}
+        onVolumeChange={vi.fn()}
+        onToggleMenu={vi.fn()}
+        onCloseMenu={vi.fn()}
+        onUserActivity={vi.fn()}
+        onScrubStart={vi.fn()}
+        onScrubEnd={vi.fn()}
+        onToggleCaptions={vi.fn()}
+        onSelectCaptionTrack={vi.fn()}
+        onRetryDirect={vi.fn()}
+        onSwitchToEmbed={vi.fn()}
+      />
+    );
+
+    expect(getWrapper()?.className).toContain("bottom-36");
+    expect(getWrapper()?.className).toContain("md:bottom-28");
+  });
 });
