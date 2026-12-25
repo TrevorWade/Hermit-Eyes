@@ -53,6 +53,9 @@ export function LibraryView() {
   const librarySearchFocusToken = useAppStore(
     (s) => s.librarySearchFocusToken
   );
+  const clearLibrarySearchFocus = useAppStore(
+    (s) => s.clearLibrarySearchFocus
+  );
 
   const [localSearch, setLocalSearch] = useState(searchQuery);
   const searchDebounceRef = useRef<number | null>(null);
@@ -61,8 +64,9 @@ export function LibraryView() {
   useEffect(() => {
     if (librarySearchFocusToken > 0) {
       searchInputRef.current?.focus();
+      clearLibrarySearchFocus();
     }
-  }, [librarySearchFocusToken]);
+  }, [librarySearchFocusToken, clearLibrarySearchFocus]);
 
   const cancelSearchDebounce = useCallback(() => {
     if (searchDebounceRef.current !== null) {

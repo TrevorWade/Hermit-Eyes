@@ -271,6 +271,7 @@ interface AppState {
   setQuickAddOpen: (open: boolean) => void;
   setCollectionPickerVideoId: (videoId: string | null) => void;
   requestLibrarySearchFocus: () => void;
+  clearLibrarySearchFocus: () => void;
 
   setSearchQuery: (query: string) => void;
   setPlatformFilter: (platform: Platform | null) => void;
@@ -425,6 +426,7 @@ export const useAppStore = create<AppState>((set, get) => {
     set((state) => ({
       librarySearchFocusToken: state.librarySearchFocusToken + 1,
     })),
+  clearLibrarySearchFocus: () => set({ librarySearchFocusToken: 0 }),
 
   setSearchQuery: (searchQuery) => set({ searchQuery }),
   setPlatformFilter: (platformFilter) => set({ platformFilter }),

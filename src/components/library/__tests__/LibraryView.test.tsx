@@ -22,8 +22,24 @@ describe("LibraryView", () => {
       activeCollectionId: null,
       collections: [],
       sort: "recent",
+      librarySearchFocusToken: 0,
       refreshLibrary: refreshLibraryMock,
     });
+  });
+
+  it("consumes librarySearchFocusToken on mount so subsequent remounts do not autofocus search", () => {
+    useAppStore.setState({ librarySearchFocusToken: 1 });
+
+    const { unmount } = render(<LibraryView />);
+    const firstInput = screen.getByLabelText("Search library");
+    expect(document.activeElement).toBe(firstInput);
+    expect(useAppStore.getState().librarySearchFocusToken).toBe(0);
+
+    unmount();
+
+    render(<LibraryView />);
+    const secondInput = screen.getByLabelText("Search library");
+    expect(document.activeElement).not.toBe(secondInput);
   });
 
   it("flushes un-debounced search input before refreshing when clicking a filter or sort control", () => {
