@@ -156,6 +156,7 @@ async fn resolve_and_persist(
                         let mut media =
                             video_record_to_resolved_media(existing, resolver.proxy(), None);
                         media.already_in_library = true;
+                        cache.set_active_playback_video(Some(media.id.clone()));
                         return Ok(media);
                     }
                 }
@@ -207,6 +208,7 @@ async fn resolve_and_persist(
     let mut final_media =
         merge_saved_record_into_resolved(&mut resolved, outcome.record, resolver.proxy(), db);
     final_media.already_in_library = outcome.already_existed;
+    cache.set_active_playback_video(Some(final_media.id.clone()));
     Ok(final_media)
 }
 
@@ -376,11 +378,14 @@ async fn get_playback_session(
         if media.playback_mode == PlaybackMode::LocalCache {
             media.caption_tracks =
                 resolver.get_caption_tracks_for_canonical(&media.canonical_url);
+            cache.set_active_playback_video(Some(media.id.clone()));
             return Ok(media);
         }
     }
 
-    re_resolve_and_persist(&video_id, &resolver, &db, &cache).await
+    let media = re_resolve_and_persist(&video_id, &resolver, &db, &cache).await?;
+    cache.set_active_playback_video(Some(media.id.clone()));
+    Ok(media)
 }
 
 #[tauri::command]
@@ -477,6 +482,7 @@ fn delete_video(
 ) -> Result<bool, ApiError> {
     let deleted = db.delete_video(&video_id).map_err(map_db_error)?;
     if let Some(ref record) = deleted {
+        cache.clear_active_playback_if(&record.id);
         cache.delete_video_files(record);
         resolver.evict_video(&record.id, &record.canonical_url);
         Ok(true)
