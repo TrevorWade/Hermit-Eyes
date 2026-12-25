@@ -1,3 +1,6 @@
+use std::sync::LazyLock;
+
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -280,4 +283,175 @@ pub enum ResolverError {
 
     #[error("Media item not found: {0}")]
     NotFound(String),
+}
+
+static RE_URL_QUERY_OR_FRAGMENT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)([a-z][a-z0-9+.-]*://[^\s"'<>?#)\]]+)[?#][^\s"'<>)\]]*"#)
+        .expect("valid url redaction regex")
+});
+
+/// Strips `?query` and `#fragment` components from any URLs embedded in `input`
+/// while preserving scheme, host, and path for safe diagnostics logging.
+pub fn redact_url_queries(input: &str) -> String {
+    RE_URL_QUERY_OR_FRAGMENT
+        .replace_all(input, "$1")
+        .into_owned()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ApiError {
+    pub code: String,
+    pub message: String,
+}
+
+impl ApiError {
+    pub fn storage(_detail: &str) -> Self {
+        Self {
+            code: "storage".to_string(),
+            message: "A local storage error occurred. Please try again.".to_string(),
+        }
+    }
+
+    pub fn validation(msg: impl Into<String>) -> Self {
+        Self {
+            code: "validation".to_string(),
+            message: redact_url_queries(&msg.into()),
+        }
+    }
+
+    pub fn not_found(msg: impl Into<String>) -> Self {
+        Self {
+            code: "not_found".to_string(),
+            message: redact_url_queries(&msg.into()),
+        }
+    }
+}
+
+impl std::fmt::Display for ApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+
+impl From<ResolverError> for ApiError {
+    fn from(err: ResolverError) -> Self {
+        match err {
+            ResolverError::InvalidInput(_) => Self {
+                code: "invalid_url".to_string(),
+                message: "Please enter a valid http or https video URL.".to_string(),
+            },
+            ResolverError::UnsupportedPlatform(_) => Self {
+                code: "unsupported_platform".to_string(),
+                message: "This link platform is not supported yet.".to_string(),
+            },
+            ResolverError::OfflineOrNetwork(_) => Self {
+                code: "offline".to_string(),
+                message: "Unable to reach the platform. Check your connection and try again."
+                    .to_string(),
+            },
+            ResolverError::PrivateOrRemoved(_) => Self {
+                code: "private".to_string(),
+                message: "This video appears private, removed, or unavailable.".to_string(),
+            },
+            ResolverError::RateLimited(_) => Self {
+                code: "rate_limited".to_string(),
+                message: "The platform rate-limited this request. Try again shortly.".to_string(),
+            },
+            ResolverError::NetworkError(_) => Self {
+                code: "network".to_string(),
+                message: "A network error occurred while contacting the platform.".to_string(),
+            },
+            ResolverError::ParseError(_) => Self {
+                code: "parse".to_string(),
+                message: "Could not read video details from the platform response.".to_string(),
+            },
+            ResolverError::NotFound(_) => Self {
+                code: "not_found".to_string(),
+                message: "The requested media item could not be found.".to_string(),
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redact_url_queries_strips_query_and_fragment_but_keeps_origin_and_path() {
+        let raw = "failed GET https://cdn.example.com/video/123.mp4?sig=secret123&exp=99#t=10 and http://host.test/a/b#frag done";
+        let redacted = redact_url_queries(raw);
+        assert_eq!(
+            redacted,
+            "failed GET https://cdn.example.com/video/123.mp4 and http://host.test/a/b done"
+        );
+        assert!(!redacted.contains("secret123"));
+        assert!(!redacted.contains("#t=10"));
+        assert!(!redacted.contains("#frag"));
+
+        let clean = "https://www.tiktok.com/@user/video/42";
+        assert_eq!(redact_url_queries(clean), clean);
+    }
+
+    #[test]
+    fn api_error_maps_resolver_variants_without_leaking_tokens_or_paths() {
+        let leaked_url = "https://cdn.example.com/stream.mp4?sig=secret123&token=xyz";
+        let leaked_path = r"C:\Users\secret\file.db";
+
+        let cases = [
+            (
+                ResolverError::InvalidInput(leaked_url.to_string()),
+                "invalid_url",
+            ),
+            (
+                ResolverError::UnsupportedPlatform(leaked_url.to_string()),
+                "unsupported_platform",
+            ),
+            (
+                ResolverError::OfflineOrNetwork(leaked_url.to_string()),
+                "offline",
+            ),
+            (
+                ResolverError::PrivateOrRemoved(leaked_url.to_string()),
+                "private",
+            ),
+            (
+                ResolverError::RateLimited(leaked_url.to_string()),
+                "rate_limited",
+            ),
+            (
+                ResolverError::NetworkError(leaked_url.to_string()),
+                "network",
+            ),
+            (
+                ResolverError::ParseError(leaked_url.to_string()),
+                "parse",
+            ),
+            (
+                ResolverError::NotFound(leaked_path.to_string()),
+                "not_found",
+            ),
+        ];
+
+        for (err, expected_code) in cases {
+            let api_err = ApiError::from(err);
+            assert_eq!(api_err.code, expected_code);
+            assert!(!api_err.message.is_empty());
+            assert!(!api_err.message.contains("?sig=secret123"));
+            assert!(!api_err.message.contains("secret123"));
+            assert!(!api_err.message.contains(leaked_path));
+        }
+
+        let storage = ApiError::storage(&format!("cannot open {leaked_path}"));
+        assert_eq!(storage.code, "storage");
+        assert!(!storage.message.contains(leaked_path));
+
+        let validation = ApiError::validation("bad input");
+        assert_eq!(validation.code, "validation");
+        assert_eq!(validation.message, "bad input");
+
+        let not_found = ApiError::not_found("missing item");
+        assert_eq!(not_found.code, "not_found");
+        assert_eq!(not_found.message, "missing item");
+    }
 }

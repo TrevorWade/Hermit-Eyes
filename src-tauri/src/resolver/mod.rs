@@ -9,18 +9,27 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
 use chrono::Utc;
 use reqwest::cookie::Jar;
 use url::Url;
 use uuid::Uuid;
 
+use crate::bounded_map::BoundedTtlMap;
 use crate::models::{
     CaptionCue, CaptionTrackInfo, Platform, PlaybackMode, ResolveDiagnostics, ResolvedMedia,
     ResolverError, VideoCaptionsResponse,
 };
 use crate::net::validate_url_syntax;
 use crate::proxy::StreamProxyState;
+
+pub const RESOLVE_TIMEOUT: Duration = Duration::from_secs(30);
+const RESOLVER_CACHE_TTL: Duration = Duration::from_secs(6 * 3600);
+const RECORDS_CACHE_CAP: usize = 256;
+const STREAMS_CACHE_CAP: usize = 256;
+const SUBTITLES_CACHE_CAP: usize = 256;
+const CAPTION_CACHE_CAP: usize = 64;
 
 use self::captions::{fetch_and_parse_captions, select_preferred_track, ExtractedSubtitle};
 
@@ -69,12 +78,27 @@ pub trait PlatformExtractor: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<ExtractedVideo, ResolverError>> + Send + 'a>>;
 }
 
+async fn run_extractor(
+    extractor: &dyn PlatformExtractor,
+    ctx: &ResolveContext<'_>,
+) -> Result<ExtractedVideo, ResolverError> {
+    tokio::time::timeout(RESOLVE_TIMEOUT, extractor.extract(ctx))
+        .await
+        .map_err(|_| {
+            ResolverError::NetworkError(format!(
+                "timed out after {}s while resolving {}",
+                RESOLVE_TIMEOUT.as_secs(),
+                extractor.platform().display_name()
+            ))
+        })?
+}
+
 pub struct LinkResolver {
     proxy: StreamProxyState,
-    records: Arc<RwLock<HashMap<String, ResolvedMedia>>>,
-    streams: Arc<RwLock<HashMap<String, ExtractedStream>>>,
-    subtitles: Arc<RwLock<HashMap<String, Vec<ExtractedSubtitle>>>>,
-    caption_cache: Arc<RwLock<HashMap<String, Vec<CaptionCue>>>>,
+    records: Arc<RwLock<BoundedTtlMap<String, ResolvedMedia>>>,
+    streams: Arc<RwLock<BoundedTtlMap<String, ExtractedStream>>>,
+    subtitles: Arc<RwLock<BoundedTtlMap<String, Vec<ExtractedSubtitle>>>>,
+    caption_cache: Arc<RwLock<BoundedTtlMap<String, Vec<CaptionCue>>>>,
     extractors: HashMap<Platform, Box<dyn PlatformExtractor>>,
 }
 
@@ -88,10 +112,22 @@ impl LinkResolver {
 
         Self {
             proxy,
-            records: Arc::new(RwLock::new(HashMap::new())),
-            streams: Arc::new(RwLock::new(HashMap::new())),
-            subtitles: Arc::new(RwLock::new(HashMap::new())),
-            caption_cache: Arc::new(RwLock::new(HashMap::new())),
+            records: Arc::new(RwLock::new(BoundedTtlMap::new(
+                RECORDS_CACHE_CAP,
+                RESOLVER_CACHE_TTL,
+            ))),
+            streams: Arc::new(RwLock::new(BoundedTtlMap::new(
+                STREAMS_CACHE_CAP,
+                RESOLVER_CACHE_TTL,
+            ))),
+            subtitles: Arc::new(RwLock::new(BoundedTtlMap::new(
+                SUBTITLES_CACHE_CAP,
+                RESOLVER_CACHE_TTL,
+            ))),
+            caption_cache: Arc::new(RwLock::new(BoundedTtlMap::new(
+                CAPTION_CACHE_CAP,
+                RESOLVER_CACHE_TTL,
+            ))),
             extractors,
         }
     }
@@ -100,20 +136,44 @@ impl LinkResolver {
         &self.proxy
     }
 
+    pub fn evict_video(&self, video_id: &str, canonical_url: &str) {
+        if let Ok(mut guard) = self.records.write() {
+            guard.retain(|k, rec| {
+                k != video_id
+                    && rec.id != video_id
+                    && (canonical_url.is_empty() || rec.canonical_url != canonical_url)
+            });
+        }
+        if !canonical_url.is_empty() {
+            if let Ok(mut guard) = self.streams.write() {
+                guard.retain(|k, _| k != canonical_url);
+            }
+            if let Ok(mut guard) = self.subtitles.write() {
+                guard.retain(|k, _| k != canonical_url);
+            }
+            let caption_prefix = format!("{canonical_url}::");
+            if let Ok(mut guard) = self.caption_cache.write() {
+                guard.retain(|k, _| !k.starts_with(&caption_prefix));
+            }
+        }
+    }
+
     pub fn get_cached_stream_by_canonical(&self, canonical_url: &str) -> Option<ExtractedStream> {
+        let key = canonical_url.to_string();
         self.streams
-            .read()
+            .write()
             .ok()
-            .and_then(|guard| guard.get(canonical_url).cloned())
+            .and_then(|mut guard| guard.get_cloned(&key))
     }
 
     pub fn get_caption_tracks_for_canonical(&self, canonical_url: &str) -> Vec<CaptionTrackInfo> {
+        let key = canonical_url.to_string();
         self.subtitles
-            .read()
+            .write()
             .ok()
-            .and_then(|guard| {
+            .and_then(|mut guard| {
                 guard
-                    .get(canonical_url)
+                    .get(&key)
                     .map(|tracks| tracks.iter().map(ExtractedSubtitle::to_info).collect())
             })
             .unwrap_or_default()
@@ -125,11 +185,12 @@ impl LinkResolver {
         canonical_url: &str,
         track_id: Option<&str>,
     ) -> Result<VideoCaptionsResponse, ResolverError> {
+        let canonical_key = canonical_url.to_string();
         let mut tracks = self
             .subtitles
-            .read()
+            .write()
             .ok()
-            .and_then(|guard| guard.get(canonical_url).cloned())
+            .and_then(|mut guard| guard.get_cloned(&canonical_key))
             .unwrap_or_default();
 
         if tracks.is_empty() {
@@ -151,7 +212,7 @@ impl LinkResolver {
                     cookie_jar: &cookie_jar,
                     redirect_trail: &redirect_trail,
                 };
-                let extracted = extractor.extract(&ctx).await?;
+                let extracted = run_extractor(extractor.as_ref(), &ctx).await?;
                 tracks = extracted.subtitle_tracks.clone();
                 if let Ok(mut guard) = self.subtitles.write() {
                     guard.insert(canonical_url.to_string(), tracks.clone());
@@ -176,9 +237,9 @@ impl LinkResolver {
         let cache_key = format!("{canonical_url}::{}", selected.id);
         if let Some(cached) = self
             .caption_cache
-            .read()
+            .write()
             .ok()
-            .and_then(|guard| guard.get(&cache_key).cloned())
+            .and_then(|mut guard| guard.get_cloned(&cache_key))
         {
             return Ok(VideoCaptionsResponse {
                 track: Some(selected.to_info()),
@@ -201,10 +262,11 @@ impl LinkResolver {
     }
 
     pub fn get_recorded_media(&self, id: &str) -> Option<ResolvedMedia> {
+        let key = id.to_string();
         self.records
-            .read()
+            .write()
             .ok()
-            .and_then(|guard| guard.get(id).cloned())
+            .and_then(|mut guard| guard.get_cloned(&key))
     }
 
     pub async fn extract_direct_stream(
@@ -232,7 +294,7 @@ impl LinkResolver {
             redirect_trail: &redirect_trail,
         };
 
-        let extracted = extractor.extract(&ctx).await?;
+        let extracted = run_extractor(extractor.as_ref(), &ctx).await?;
         if let Some(ref stream) = extracted.direct_stream {
             if let Ok(mut guard) = self.streams.write() {
                 guard.insert(extracted.canonical_url.clone(), stream.clone());
@@ -261,7 +323,7 @@ impl LinkResolver {
         let extracted_url = extract_first_url(raw_input)
             .ok_or_else(|| ResolverError::InvalidInput(raw_input.trim().to_string()))?;
 
-        let parsed = Url::parse(&extracted_url)
+        let parsed = validate_url_syntax(&extracted_url)
             .map_err(|e| ResolverError::InvalidInput(format!("{extracted_url}: {e}")))?;
 
         let platform = detect_platform(&parsed)
@@ -273,10 +335,7 @@ impl LinkResolver {
 
     pub async fn re_resolve_by_id(&self, id: &str) -> Result<ResolvedMedia, ResolverError> {
         let existing = self
-            .records
-            .read()
-            .ok()
-            .and_then(|guard| guard.get(id).cloned())
+            .get_recorded_media(id)
             .ok_or_else(|| ResolverError::NotFound(id.to_string()))?;
 
         let target_url = if !existing.canonical_url.is_empty() {
@@ -285,7 +344,7 @@ impl LinkResolver {
             existing.original_url.clone()
         };
 
-        let parsed = Url::parse(&target_url)
+        let parsed = validate_url_syntax(&target_url)
             .map_err(|e| ResolverError::InvalidInput(format!("{target_url}: {e}")))?;
 
         let mut updated = self
@@ -303,10 +362,11 @@ impl LinkResolver {
     }
 
     pub fn get_diagnostics(&self, id: &str) -> Option<ResolveDiagnostics> {
+        let key = id.to_string();
         self.records
-            .read()
+            .write()
             .ok()
-            .and_then(|guard| guard.get(id).map(|m| m.diagnostics.clone()))
+            .and_then(|mut guard| guard.get(&key).map(|m| m.diagnostics.clone()))
     }
 
     async fn resolve_for_platform(
@@ -333,7 +393,7 @@ impl LinkResolver {
             redirect_trail: &redirect_trail,
         };
 
-        let extracted = extractor.extract(&ctx).await?;
+        let extracted = run_extractor(extractor.as_ref(), &ctx).await?;
         let subtitle_tracks = extracted.subtitle_tracks.clone();
         if let Ok(mut guard) = self.subtitles.write() {
             guard.insert(extracted.canonical_url.clone(), subtitle_tracks.clone());
@@ -474,6 +534,119 @@ mod tests {
         assert!(resolver
             .get_cached_stream_by_canonical(&media.canonical_url)
             .is_none());
+    }
+
+    #[test]
+    fn evict_video_removes_records_streams_subtitles_and_captions() {
+        let proxy = StreamProxyState::new();
+        let resolver = LinkResolver::new(proxy);
+        let canonical = "https://www.tiktok.com/@test/video/777";
+        let other_canonical = "https://www.tiktok.com/@test/video/888";
+
+        let make_media = |id: &str, url: &str| ResolvedMedia {
+            id: id.to_string(),
+            platform: Platform::TikTok,
+            original_url: url.to_string(),
+            canonical_url: url.to_string(),
+            platform_video_id: id.to_string(),
+            title: "t".to_string(),
+            author_name: None,
+            author_handle: None,
+            notes: String::new(),
+            thumbnail_url: None,
+            local_thumbnail_path: None,
+            local_thumbnail_url: None,
+            duration_secs: None,
+            playback_mode: PlaybackMode::EmbedFallback,
+            stream_proxy_url: None,
+            embed_url: "https://example.com/embed".to_string(),
+            is_cached_offline: false,
+            cached_file_size_bytes: None,
+            watch_count: 0,
+            created_at: 0,
+            last_watched_at: None,
+            last_position_secs: 0.0,
+            collection_ids: vec![],
+            already_in_library: false,
+            caption_tracks: vec![],
+            diagnostics: ResolveDiagnostics::default(),
+        };
+
+        resolver
+            .records
+            .write()
+            .unwrap()
+            .insert("vid-1".to_string(), make_media("vid-1", canonical));
+        resolver
+            .records
+            .write()
+            .unwrap()
+            .insert("vid-2".to_string(), make_media("vid-2", other_canonical));
+        resolver.streams.write().unwrap().insert(
+            canonical.to_string(),
+            ExtractedStream {
+                url: "https://cdn.example.com/1.mp4".to_string(),
+                headers: vec![],
+                content_type: Some("video/mp4".to_string()),
+            },
+        );
+        resolver.streams.write().unwrap().insert(
+            other_canonical.to_string(),
+            ExtractedStream {
+                url: "https://cdn.example.com/2.mp4".to_string(),
+                headers: vec![],
+                content_type: Some("video/mp4".to_string()),
+            },
+        );
+        resolver.subtitles.write().unwrap().insert(
+            canonical.to_string(),
+            vec![ExtractedSubtitle {
+                id: "en".to_string(),
+                language: "en".to_string(),
+                label: "English".to_string(),
+                url: "https://cdn.example.com/en.vtt".to_string(),
+                is_auto_generated: false,
+                headers: vec![],
+            }],
+        );
+        resolver.caption_cache.write().unwrap().insert(
+            format!("{canonical}::en"),
+            vec![CaptionCue {
+                start_secs: 0.0,
+                end_secs: 1.0,
+                text: "hi".to_string(),
+            }],
+        );
+        resolver.caption_cache.write().unwrap().insert(
+            format!("{other_canonical}::en"),
+            vec![CaptionCue {
+                start_secs: 0.0,
+                end_secs: 1.0,
+                text: "keep".to_string(),
+            }],
+        );
+
+        resolver.evict_video("vid-1", canonical);
+
+        assert!(resolver.get_recorded_media("vid-1").is_none());
+        assert!(resolver.get_recorded_media("vid-2").is_some());
+        assert!(resolver.get_cached_stream_by_canonical(canonical).is_none());
+        assert!(resolver
+            .get_cached_stream_by_canonical(other_canonical)
+            .is_some());
+        assert!(resolver.get_caption_tracks_for_canonical(canonical).is_empty());
+        assert!(resolver
+            .caption_cache
+            .write()
+            .unwrap()
+            .get(&format!("{canonical}::en"))
+            .is_none());
+        assert!(resolver
+            .caption_cache
+            .write()
+            .unwrap()
+            .get(&format!("{other_canonical}::en"))
+            .is_some());
     }
 
     #[tokio::test]
