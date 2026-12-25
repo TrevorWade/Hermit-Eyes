@@ -40,6 +40,7 @@ export function DesktopSidebar() {
 
   return (
     <aside
+      aria-label="Sidebar"
       className={`hidden shrink-0 flex-col border-r border-white/[0.08] bg-surface-1 transition-all duration-200 md:flex ${
         collapsed ? "w-[68px]" : "w-56"
       }`}
@@ -86,7 +87,7 @@ export function DesktopSidebar() {
         </button>
       </div>
 
-      <nav className="flex-1 space-y-1 px-2.5 py-1">
+      <nav aria-label="Primary navigation" className="flex-1 space-y-1 px-2.5 py-1">
         {NAV_ITEMS.map(({ id, label, icon: Icon }) => {
           const isActive = activeView === id;
           return (

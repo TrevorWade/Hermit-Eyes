@@ -1,5 +1,6 @@
-import { type FormEvent, useEffect, useRef, useState } from "react";
+import { type FormEvent, useCallback, useRef, useState } from "react";
 import { AlertCircle, ClipboardPaste, Link2, Loader2, Play, X } from "lucide-react";
+import { useModalFocus } from "../../hooks/useModalFocus";
 import {
   extractSupportedVideoUrl,
   parseIncomingLink,
@@ -18,28 +19,15 @@ export function QuickAddModal() {
   const pushToast = useAppStore((s) => s.pushToast);
 
   const [value, setValue] = useState("");
+  const dialogRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
 
-  useEffect(() => {
-    if (!open) return;
+  const closeModal = useCallback(() => {
+    clearResolveError();
+    setOpen(false);
+  }, [clearResolveError, setOpen]);
 
-    const timer = window.setTimeout(() => {
-      inputRef.current?.focus();
-    }, 50);
-
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        clearResolveError();
-        setOpen(false);
-      }
-    };
-
-    window.addEventListener("keydown", onKeyDown);
-    return () => {
-      window.clearTimeout(timer);
-      window.removeEventListener("keydown", onKeyDown);
-    };
-  }, [open, setOpen, clearResolveError]);
+  useModalFocus(open, dialogRef, closeModal, inputRef);
 
   if (!open) return null;
 
@@ -68,20 +56,17 @@ export function QuickAddModal() {
     }
   };
 
-  const closeModal = () => {
-    clearResolveError();
-    setOpen(false);
-  };
-
   return (
     <div
       className="fixed inset-0 z-50 flex items-end justify-center bg-black/80 backdrop-blur-sm md:items-start md:px-4 md:pt-[15vh]"
       onClick={closeModal}
     >
       <div
+        ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-labelledby="quick-add-title"
+        tabIndex={-1}
         className="safe-pb w-full max-w-lg rounded-t-2xl border-x border-t border-white/[0.1] bg-surface-1 md:rounded-2xl md:border"
         onClick={(e) => e.stopPropagation()}
       >
@@ -97,14 +82,14 @@ export function QuickAddModal() {
           </div>
 
           <div className="flex items-center gap-2">
-            <kbd className="hidden rounded border border-white/[0.08] bg-black px-1.5 py-0.5 font-mono text-[10px] text-slate-500 md:inline-block">
+            <kbd className="hidden rounded border border-white/[0.08] bg-black px-1.5 py-0.5 font-mono text-[10px] text-slate-400 md:inline-block">
               ESC
             </kbd>
             <button
               type="button"
               onClick={closeModal}
               aria-label="Close Quick-Add"
-              className="rounded-lg p-1 text-slate-400 transition hover:bg-white/[0.06] hover:text-white"
+              className="flex min-h-[44px] min-w-[44px] items-center justify-center rounded-lg p-1 text-slate-400 transition hover:bg-white/[0.06] hover:text-white md:min-h-0 md:min-w-0"
             >
               <X className="h-4 w-4" />
             </button>
@@ -123,7 +108,7 @@ export function QuickAddModal() {
               }}
               placeholder="Paste video URL or share text..."
               aria-label="Video link or share text"
-              className="min-w-0 flex-1 bg-transparent py-1.5 text-sm text-white placeholder-slate-500 outline-none"
+              className="min-w-0 flex-1 bg-transparent py-1.5 text-sm text-white placeholder-slate-400 outline-none"
             />
             {value.length > 0 && (
               <button
@@ -133,7 +118,7 @@ export function QuickAddModal() {
                   inputRef.current?.focus();
                 }}
                 aria-label="Clear link input"
-                className="shrink-0 rounded-lg p-1.5 text-slate-500 transition hover:text-slate-200"
+                className="shrink-0 rounded-lg p-1.5 text-slate-400 transition hover:text-slate-200"
               >
                 <X className="h-3.5 w-3.5" />
               </button>
@@ -163,12 +148,12 @@ export function QuickAddModal() {
                 <span className="shrink-0 text-slate-400">
                   Unsupported host
                 </span>
-                <span className="truncate font-mono text-slate-500">
+                <span className="truncate font-mono text-slate-400">
                   {parsedUrl}
                 </span>
               </div>
             ) : (
-              <span className="text-[11px] text-slate-500">
+              <span className="text-[11px] text-slate-400">
                 TikTok, Instagram, YouTube Shorts, Facebook Reels
               </span>
             )}

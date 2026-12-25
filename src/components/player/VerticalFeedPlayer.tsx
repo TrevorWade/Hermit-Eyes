@@ -383,6 +383,7 @@ export function VerticalFeedPlayer() {
 
   return (
     <div className="mx-auto grid w-full max-w-6xl min-w-0 grid-cols-1 gap-5 p-3 pb-24 md:p-6 lg:grid-cols-[minmax(0,1fr)_350px]">
+      <h1 className="sr-only">{media.title}</h1>
       <div className="flex min-w-0 flex-col items-center gap-3">
         <div
           onTouchStart={handleTouchStart}

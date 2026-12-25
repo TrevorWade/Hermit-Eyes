@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { Bell, WifiOff, X } from "lucide-react";
+import { AlertCircle, Bell, WifiOff, X } from "lucide-react";
 import { CollectionsView } from "./components/collections/CollectionsView";
 import { CollectionPickerModal } from "./components/common/CollectionPickerModal";
 import { ErrorBoundary } from "./components/common/ErrorBoundary";
@@ -52,6 +52,7 @@ function App() {
   const setOfflineOnly = useAppStore((s) => s.setOfflineOnly);
   const refreshLibrary = useAppStore((s) => s.refreshLibrary);
   const bootstrap = useAppStore((s) => s.bootstrap);
+  const bootstrapError = useAppStore((s) => s.bootstrapError);
   const resolveAndPlay = useAppStore((s) => s.resolveAndPlay);
   const handleCacheProgressEvent = useAppStore(
     (s) => s.handleCacheProgressEvent
@@ -61,6 +62,9 @@ function App() {
     typeof navigator !== "undefined" ? navigator.onLine : true
   );
   const [offlineBannerDismissed, setOfflineBannerDismissed] = useState(false);
+  const [dismissedBootstrapError, setDismissedBootstrapError] = useState<
+    string | null
+  >(null);
 
   const [clipboardOffer, setClipboardOffer] = useState<{
     url: string;
@@ -235,10 +239,49 @@ function App() {
 
   return (
     <div className="flex min-h-screen w-full overflow-x-hidden bg-black text-slate-100">
+      <a
+        href="#main-content"
+        className="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-[60] focus:rounded-lg focus:bg-cta-fill focus:px-3 focus:py-2 focus:text-xs focus:font-semibold focus:text-white focus:shadow-lg"
+      >
+        Skip to main content
+      </a>
+
       <DesktopSidebar />
 
       <div className="flex min-h-screen min-w-0 flex-1 flex-col bg-black">
         <AppBannerHeader />
+
+        {bootstrapError && dismissedBootstrapError !== bootstrapError && (
+          <div
+            role="alert"
+            className="mx-4 mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-500/40 bg-rose-500/10 px-3.5 py-2 text-xs text-rose-100"
+          >
+            <div className="flex min-w-0 items-center gap-2">
+              <AlertCircle className="h-3.5 w-3.5 shrink-0 text-rose-300" />
+              <span className="break-words">{bootstrapError}</span>
+            </div>
+            <div className="flex shrink-0 items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setDismissedBootstrapError(null);
+                  void bootstrap();
+                }}
+                className="rounded-lg border border-rose-400/40 bg-black/50 px-2.5 py-1 text-[11px] font-medium text-rose-100 hover:bg-black/80"
+              >
+                Retry
+              </button>
+              <button
+                type="button"
+                onClick={() => setDismissedBootstrapError(bootstrapError)}
+                aria-label="Dismiss startup error"
+                className="flex min-h-[44px] min-w-[44px] items-center justify-center rounded-lg p-1 text-rose-200 hover:text-white md:min-h-0 md:min-w-0"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
 
         {!isOnline && !offlineBannerDismissed && (
           <div className="mx-4 mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3.5 py-2 text-xs text-amber-100">
@@ -310,7 +353,10 @@ function App() {
           </div>
         )}
 
-        <main className="safe-px flex min-w-0 flex-1 flex-col">
+        <main
+          id="main-content"
+          className="safe-px flex min-w-0 flex-1 flex-col"
+        >
           <ErrorBoundary
             key={activeView}
             fallbackTitle="Unable to display this view"

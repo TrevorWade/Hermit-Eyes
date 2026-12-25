@@ -67,6 +67,7 @@ export function PlayerDrawer({
 
   return (
     <aside
+      aria-label="Video details and queue"
       className={`min-w-0 space-y-3 ${
         openOnMobile ? "block" : "hidden lg:block"
       }`}

@@ -34,7 +34,10 @@ export function MobileBottomNav() {
   };
 
   return (
-    <nav className="safe-pb safe-px fixed inset-x-0 bottom-0 z-40 border-t border-white/[0.08] bg-black/92 backdrop-blur-lg md:hidden">
+    <nav
+      aria-label="Bottom navigation"
+      className="safe-pb safe-px fixed inset-x-0 bottom-0 z-40 border-t border-white/[0.08] bg-black/92 backdrop-blur-lg md:hidden"
+    >
       <div className="mx-auto flex max-w-lg items-center justify-around px-2 py-1.5">
         {navItem("collections", "Collections", FolderHeart)}
         {navItem("history", "History", History)}

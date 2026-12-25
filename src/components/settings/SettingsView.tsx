@@ -82,7 +82,7 @@ export function SettingsView() {
 
   return (
     <div className="mx-auto w-full max-w-3xl min-w-0 space-y-6 p-4 pb-24 md:p-6">
-      <header className="flex items-center justify-between gap-3">
+      <div className="flex items-center justify-between gap-3">
         <h1 className="text-base font-semibold tracking-tight text-white">
           Settings
         </h1>
@@ -91,7 +91,7 @@ export function SettingsView() {
             {health.app_name}
           </span>
         )}
-      </header>
+      </div>
 
       <SettingsSection
         title="Storage & Offline Cache"

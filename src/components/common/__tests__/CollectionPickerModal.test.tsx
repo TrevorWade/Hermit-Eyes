@@ -120,19 +120,21 @@ describe("CollectionPickerModal", () => {
 
     render(<CollectionPickerModal />);
 
-    const collectionBtn = screen.getByRole("button", { name: /Saved/i });
-    expect(collectionBtn.className).not.toContain("border-neon-violet/50");
+    const collectionRow = screen.getByRole("checkbox", { name: /Saved/i });
+    expect(collectionRow).toHaveAttribute("aria-checked", "false");
+    expect(collectionRow.className).not.toContain("border-neon-blue/50");
 
-    fireEvent.click(collectionBtn);
-    expect(collectionBtn.className).toContain("border-neon-violet/50");
+    fireEvent.click(collectionRow);
+    expect(collectionRow).toHaveAttribute("aria-checked", "true");
+    expect(collectionRow.className).toContain("border-neon-blue/50");
 
     await act(async () => {
       await useAppStore.getState().saveVideoProgress("v1", 5, false);
     });
 
-    expect(screen.getByRole("button", { name: /Saved/i }).className).toContain(
-      "border-neon-violet/50"
-    );
+    const refreshedRow = screen.getByRole("checkbox", { name: /Saved/i });
+    expect(refreshedRow).toHaveAttribute("aria-checked", "true");
+    expect(refreshedRow.className).toContain("border-neon-blue/50");
   });
 
   it("keeps the modal open when saveVideoCollections returns false", async () => {
@@ -151,5 +153,75 @@ describe("CollectionPickerModal", () => {
 
     expect(useAppStore.getState().collectionPickerVideoId).toBe("v1");
     expect(screen.getByText("Add to Collections")).toBeInTheDocument();
+  });
+
+  it("exposes dialog ARIA attributes, accessible labels, and standardized design tokens", () => {
+    const { container } = render(<CollectionPickerModal />);
+
+    const dialog = screen.getByRole("dialog");
+    expect(dialog).toHaveAttribute("aria-modal", "true");
+    const labelledBy = dialog.getAttribute("aria-labelledby");
+    expect(labelledBy).toBeTruthy();
+    expect(document.getElementById(labelledBy!)).toHaveTextContent(
+      "Add to Collections"
+    );
+
+    expect(
+      screen.getByRole("button", { name: "Close collection picker" })
+    ).toBeInTheDocument();
+    expect(screen.getByLabelText("New collection name")).toBeInTheDocument();
+
+    expect(dialog.className).toContain("rounded-2xl");
+    expect(dialog.className).not.toContain("rounded-3xl");
+    expect(container.innerHTML).not.toContain("neon-violet");
+
+    const saveBtn = screen.getByRole("button", { name: /Save Membership/i });
+    expect(saveBtn.className).toContain("bg-cta-fill");
+  });
+
+  it("closes on Escape key press", () => {
+    render(<CollectionPickerModal />);
+
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    fireEvent.keyDown(document, { key: "Escape" });
+
+    expect(useAppStore.getState().collectionPickerVideoId).toBeNull();
+  });
+
+  it("auto-selects a newly created collection returned by createCollection", async () => {
+    const created = {
+      id: "c-new",
+      name: "Favorites",
+      accent_color: "#2F91EB",
+      icon: null,
+      created_at: 2,
+    };
+    mockedApi.createCollection.mockResolvedValueOnce(created);
+    mockedApi.listCollections.mockResolvedValueOnce([
+      {
+        id: "c1",
+        name: "Saved",
+        accent_color: "#A855F7",
+        icon: null,
+        created_at: 1,
+        video_count: 0,
+      },
+      { ...created, video_count: 0 },
+    ]);
+
+    render(<CollectionPickerModal />);
+
+    const input = screen.getByLabelText("New collection name");
+    fireEvent.change(input, { target: { value: "Favorites" } });
+    fireEvent.click(screen.getByRole("button", { name: /Create/i }));
+
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const newRow = screen.getByRole("checkbox", { name: /Favorites/i });
+    expect(newRow).toHaveAttribute("aria-checked", "true");
+    expect(input).toHaveValue("");
   });
 });
