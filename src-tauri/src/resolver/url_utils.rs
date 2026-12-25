@@ -1,16 +1,19 @@
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use regex::Regex;
 use reqwest::cookie::{CookieStore, Jar};
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, ACCEPT_LANGUAGE, USER_AGENT};
-use reqwest::redirect::Policy;
 use scraper::{Html, Selector};
 use url::Url;
 
 use crate::models::{Platform, ResolverError};
+use crate::net::{build_safe_client, read_text_limited, MAX_HTML_BYTES};
 
 pub const DESKTOP_CHROME_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+static RE_FIRST_URL: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"https?://[^\s<>"'`]+"#).expect("valid URL regex"));
 
 #[derive(Debug, Clone, Default)]
 pub struct OgMetadata {
@@ -23,8 +26,7 @@ pub struct OgMetadata {
 }
 
 pub fn extract_first_url(raw: &str) -> Option<String> {
-    let re = Regex::new(r#"https?://[^\s<>"'`]+"#).ok()?;
-    for mat in re.find_iter(raw) {
+    for mat in RE_FIRST_URL.find_iter(raw) {
         let trimmed = mat.as_str().trim_end_matches([
             '.', ',', ')', ']', '}', ';', ':', '!', '?', '\'', '"',
         ]);
@@ -100,7 +102,15 @@ pub fn is_short_redirect_url(url: &Url) -> bool {
 }
 
 pub fn unescape_json_url(raw: &str) -> String {
-    let mut out = raw
+    let wrapped = format!("\"{raw}\"");
+    let decoded = serde_json::from_str::<String>(&wrapped).unwrap_or_else(|_| raw.to_string());
+    let mut out = if decoded.contains(r"\/") || decoded.contains(r"\u00") || decoded.contains(r"\\") {
+        let wrapped_again = format!("\"{decoded}\"");
+        serde_json::from_str::<String>(&wrapped_again).unwrap_or(decoded)
+    } else {
+        decoded
+    };
+    out = out
         .replace(r"\\\/", "/")
         .replace(r"\\/", "/")
         .replace(r"\/", "/")
@@ -134,6 +144,10 @@ pub fn encode_url_component(input: &str) -> String {
 
 pub fn extract_og_meta(html: &str) -> OgMetadata {
     let document = Html::parse_document(html);
+    extract_og_meta_from_doc(&document)
+}
+
+pub fn extract_og_meta_from_doc(document: &Html) -> OgMetadata {
     let mut meta = OgMetadata::default();
 
     if let Ok(meta_sel) = Selector::parse("meta") {
@@ -214,32 +228,56 @@ pub fn build_http_client(
     cookie_jar: Option<Arc<Jar>>,
     redirect_trail: Option<Arc<Mutex<Vec<String>>>>,
 ) -> Result<reqwest::Client, ResolverError> {
-    let mut builder = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(12))
-        .timeout(Duration::from_secs(20))
-        .user_agent(DESKTOP_CHROME_UA);
+    build_safe_client(
+        Duration::from_secs(12),
+        Duration::from_secs(20),
+        cookie_jar,
+        redirect_trail,
+        10,
+    )
+    .map_err(|e| ResolverError::NetworkError(format!("failed to build http client: {e}")))
+}
 
-    if let Some(jar) = cookie_jar {
-        builder = builder.cookie_provider(jar);
-    }
-
+pub async fn resolve_redirect_location_only(
+    client: &reqwest::Client,
+    url: &str,
+    headers: HeaderMap,
+    redirect_trail: Option<&Arc<Mutex<Vec<String>>>>,
+) -> Result<(Url, Vec<String>, u16), ResolverError> {
     if let Some(trail) = redirect_trail {
-        builder = builder.redirect(Policy::custom(move |attempt| {
-            if attempt.previous().len() >= 10 {
-                return attempt.stop();
+        if let Ok(mut guard) = trail.lock() {
+            if guard.is_empty() {
+                guard.push(url.to_string());
             }
-            if let Ok(mut guard) = trail.lock() {
-                guard.push(attempt.url().to_string());
-            }
-            attempt.follow()
-        }));
-    } else {
-        builder = builder.redirect(Policy::limited(10));
+        }
     }
 
-    builder
-        .build()
-        .map_err(|e| ResolverError::NetworkError(format!("failed to build http client: {e}")))
+    let head_result = client.head(url).headers(headers.clone()).send().await;
+    let response = match head_result {
+        Ok(resp) if resp.url().as_str() != url || resp.status().is_success() => resp,
+        _ => client
+            .get(url)
+            .headers(headers)
+            .send()
+            .await
+            .map_err(|e| classify_reqwest_error(&format!("GET {url} failed"), &e))?,
+    };
+
+    let status = response.status().as_u16();
+    let final_url = response.url().clone();
+    drop(response);
+
+    let mut chain = if let Some(trail) = redirect_trail {
+        trail.lock().map(|g| g.clone()).unwrap_or_default()
+    } else {
+        vec![url.to_string()]
+    };
+
+    if chain.last().map(|s| s.as_str()) != Some(final_url.as_str()) {
+        chain.push(final_url.to_string());
+    }
+
+    Ok((final_url, chain, status))
 }
 
 pub async fn follow_redirects_with_body(
@@ -265,10 +303,9 @@ pub async fn follow_redirects_with_body(
 
     let status = response.status().as_u16();
     let final_url = response.url().clone();
-    let body = response
-        .text()
+    let body = read_text_limited(response, MAX_HTML_BYTES)
         .await
-        .map_err(|e| classify_reqwest_error(&format!("reading body from {final_url} failed"), &e))?;
+        .map_err(|e| ResolverError::NetworkError(format!("reading body from {final_url} failed: {e}")))?;
 
     let mut chain = if let Some(trail) = redirect_trail {
         trail.lock().map(|g| g.clone()).unwrap_or_default()

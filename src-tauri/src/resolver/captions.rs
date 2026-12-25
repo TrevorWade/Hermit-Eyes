@@ -1,8 +1,28 @@
+use std::sync::LazyLock;
+
 use regex::Regex;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 
 use crate::models::{CaptionCue, CaptionTrackInfo, ResolverError};
+use crate::net::{read_text_limited, validate_url_syntax, MAX_CAPTION_BYTES};
 use crate::resolver::url_utils::classify_reqwest_error;
+
+static RE_TIMEDTEXT_TEXT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?s)<text\b([^>]*)>(.*?)</text>"#).expect("valid text tag regex"));
+static RE_TIMEDTEXT_P: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?s)<p\b([^>]*)>(.*?)</p>"#).expect("valid p tag regex"));
+static RE_ATTR_START: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"\bstart\s*=\s*["']([^"']+)["']"#).expect("valid start attr regex"));
+static RE_ATTR_DUR: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"\bdur\s*=\s*["']([^"']+)["']"#).expect("valid dur attr regex"));
+static RE_ATTR_T: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"\bt\s*=\s*["']([^"']+)["']"#).expect("valid t attr regex"));
+static RE_ATTR_D: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"\bd\s*=\s*["']([^"']+)["']"#).expect("valid d attr regex"));
+static RE_ENTITY_DEC: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"&#(\d+);").expect("valid dec entity regex"));
+static RE_ENTITY_HEX: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"&#[xX]([0-9a-fA-F]+);").expect("valid hex entity regex"));
 
 #[derive(Debug, Clone)]
 pub struct ExtractedSubtitle {
@@ -59,6 +79,8 @@ pub async fn fetch_and_parse_captions(
     client: &reqwest::Client,
     track: &ExtractedSubtitle,
 ) -> Result<Vec<CaptionCue>, ResolverError> {
+    validate_url_syntax(&track.url).map_err(ResolverError::InvalidInput)?;
+
     let mut header_map = HeaderMap::new();
     for (k, v) in &track.headers {
         if let (Ok(name), Ok(val)) = (
@@ -84,10 +106,9 @@ pub async fn fetch_and_parse_captions(
         )));
     }
 
-    let body = resp
-        .text()
+    let body = read_text_limited(resp, MAX_CAPTION_BYTES)
         .await
-        .map_err(|e| classify_reqwest_error("Reading caption response failed", &e))?;
+        .map_err(|e| ResolverError::NetworkError(format!("Reading caption response failed: {e}")))?;
 
     Ok(parse_captions_text(&body))
 }
@@ -221,22 +242,22 @@ fn parse_timestamp(raw: &str) -> Option<f64> {
 fn parse_youtube_timedtext_xml(input: &str) -> Vec<CaptionCue> {
     let mut cues = Vec::new();
 
-    if let Ok(re_text) = Regex::new(r#"(?s)<text\b([^>]*)>(.*?)</text>"#) {
-        for cap in re_text.captures_iter(input) {
-            let attrs = cap.get(1).map(|m| m.as_str()).unwrap_or("");
-            let inner = cap.get(2).map(|m| m.as_str()).unwrap_or("");
-            let Some(start) = extract_xml_attr_f64(attrs, "start") else {
-                continue;
-            };
-            let dur = extract_xml_attr_f64(attrs, "dur").unwrap_or(2.0).max(0.2);
-            let text = clean_caption_fragment(inner);
-            if !text.is_empty() {
-                cues.push(CaptionCue {
-                    start_secs: start,
-                    end_secs: start + dur,
-                    text,
-                });
-            }
+    for cap in RE_TIMEDTEXT_TEXT.captures_iter(input) {
+        let attrs = cap.get(1).map(|m| m.as_str()).unwrap_or("");
+        let inner = cap.get(2).map(|m| m.as_str()).unwrap_or("");
+        let Some(start) = extract_xml_attr_f64(attrs, &RE_ATTR_START) else {
+            continue;
+        };
+        let dur = extract_xml_attr_f64(attrs, &RE_ATTR_DUR)
+            .unwrap_or(2.0)
+            .max(0.2);
+        let text = clean_caption_fragment(inner);
+        if !text.is_empty() {
+            cues.push(CaptionCue {
+                start_secs: start,
+                end_secs: start + dur,
+                text,
+            });
         }
     }
 
@@ -244,31 +265,29 @@ fn parse_youtube_timedtext_xml(input: &str) -> Vec<CaptionCue> {
         return cues;
     }
 
-    if let Ok(re_p) = Regex::new(r#"(?s)<p\b([^>]*)>(.*?)</p>"#) {
-        for cap in re_p.captures_iter(input) {
-            let attrs = cap.get(1).map(|m| m.as_str()).unwrap_or("");
-            let inner = cap.get(2).map(|m| m.as_str()).unwrap_or("");
-            let Some(start_ms) = extract_xml_attr_f64(attrs, "t") else {
-                continue;
-            };
-            let dur_ms = extract_xml_attr_f64(attrs, "d").unwrap_or(2000.0).max(200.0);
-            let text = clean_caption_fragment(inner);
-            if !text.is_empty() {
-                cues.push(CaptionCue {
-                    start_secs: start_ms / 1000.0,
-                    end_secs: (start_ms + dur_ms) / 1000.0,
-                    text,
-                });
-            }
+    for cap in RE_TIMEDTEXT_P.captures_iter(input) {
+        let attrs = cap.get(1).map(|m| m.as_str()).unwrap_or("");
+        let inner = cap.get(2).map(|m| m.as_str()).unwrap_or("");
+        let Some(start_ms) = extract_xml_attr_f64(attrs, &RE_ATTR_T) else {
+            continue;
+        };
+        let dur_ms = extract_xml_attr_f64(attrs, &RE_ATTR_D)
+            .unwrap_or(2000.0)
+            .max(200.0);
+        let text = clean_caption_fragment(inner);
+        if !text.is_empty() {
+            cues.push(CaptionCue {
+                start_secs: start_ms / 1000.0,
+                end_secs: (start_ms + dur_ms) / 1000.0,
+                text,
+            });
         }
     }
 
     cues
 }
 
-fn extract_xml_attr_f64(attrs: &str, name: &str) -> Option<f64> {
-    let pattern = format!(r#"\b{name}\s*=\s*["']([^"']+)["']"#);
-    let re = Regex::new(&pattern).ok()?;
+fn extract_xml_attr_f64(attrs: &str, re: &Regex) -> Option<f64> {
     let val = re.captures(attrs)?.get(1)?.as_str();
     val.parse::<f64>().ok()
 }
@@ -290,15 +309,35 @@ fn clean_caption_fragment(raw: &str) -> String {
 
 fn strip_markup_tags(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
-    let mut in_tag = false;
-    for ch in raw.chars() {
-        match ch {
-            '<' => in_tag = true,
-            '>' => in_tag = false,
-            _ if !in_tag => out.push(ch),
-            _ => {}
+    let mut rest = raw;
+    while let Some(lt_idx) = rest.find('<') {
+        out.push_str(&rest[..lt_idx]);
+        let after_lt = &rest[lt_idx + 1..];
+        if let Some(delim_idx) = after_lt.find(['<', '>']) {
+            if after_lt.as_bytes()[delim_idx] == b'<' {
+                out.push('<');
+                out.push_str(&after_lt[..delim_idx]);
+                rest = &after_lt[delim_idx..];
+            } else {
+                let inner = &after_lt[..delim_idx];
+                let starts_like_tag = inner.starts_with('/')
+                    || inner.starts_with('!')
+                    || inner.starts_with(|c: char| c.is_ascii_alphabetic() || c.is_ascii_digit());
+                if starts_like_tag {
+                    rest = &after_lt[delim_idx + 1..];
+                } else {
+                    out.push('<');
+                    out.push_str(&after_lt[..delim_idx + 1]);
+                    rest = &after_lt[delim_idx + 1..];
+                }
+            }
+        } else {
+            out.push('<');
+            out.push_str(after_lt);
+            return out;
         }
     }
+    out.push_str(rest);
     out
 }
 
@@ -314,28 +353,24 @@ fn decode_entities(raw: &str) -> String {
         .replace("\\n", "\n");
 
     if s.contains("&#") {
-        if let Ok(re_dec) = Regex::new(r"&#(\d+);") {
-            s = re_dec
-                .replace_all(&s, |caps: &regex::Captures| {
-                    caps.get(1)
-                        .and_then(|m| m.as_str().parse::<u32>().ok())
-                        .and_then(char::from_u32)
-                        .map(|c| c.to_string())
-                        .unwrap_or_else(|| caps[0].to_string())
-                })
-                .into_owned();
-        }
-        if let Ok(re_hex) = Regex::new(r"&#[xX]([0-9a-fA-F]+);") {
-            s = re_hex
-                .replace_all(&s, |caps: &regex::Captures| {
-                    caps.get(1)
-                        .and_then(|m| u32::from_str_radix(m.as_str(), 16).ok())
-                        .and_then(char::from_u32)
-                        .map(|c| c.to_string())
-                        .unwrap_or_else(|| caps[0].to_string())
-                })
-                .into_owned();
-        }
+        s = RE_ENTITY_DEC
+            .replace_all(&s, |caps: &regex::Captures| {
+                caps.get(1)
+                    .and_then(|m| m.as_str().parse::<u32>().ok())
+                    .and_then(char::from_u32)
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| caps[0].to_string())
+            })
+            .into_owned();
+        s = RE_ENTITY_HEX
+            .replace_all(&s, |caps: &regex::Captures| {
+                caps.get(1)
+                    .and_then(|m| u32::from_str_radix(m.as_str(), 16).ok())
+                    .and_then(char::from_u32)
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| caps[0].to_string())
+            })
+            .into_owned();
     }
 
     s
@@ -451,6 +486,18 @@ Check the trunk space
         assert_eq!(
             select_preferred_track(&tracks, Some("es-auto")).map(|t| t.id.as_str()),
             Some("es-auto")
+        );
+    }
+
+    #[test]
+    fn strip_markup_tags_preserves_unclosed_angle_bracket() {
+        assert_eq!(
+            strip_markup_tags("ratio < 2x speed"),
+            "ratio < 2x speed"
+        );
+        assert_eq!(
+            strip_markup_tags("<i>hello</i> and ratio < 2x"),
+            "hello and ratio < 2x"
         );
     }
 }

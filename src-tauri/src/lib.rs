@@ -3,6 +3,7 @@ pub mod db;
 #[cfg(desktop)]
 mod desktop;
 pub mod models;
+pub mod net;
 pub mod proxy;
 pub mod resolver;
 

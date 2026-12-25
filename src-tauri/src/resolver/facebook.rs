@@ -1,17 +1,57 @@
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::LazyLock;
 
 use regex::Regex;
 use reqwest::header::{HeaderName, HeaderValue, REFERER};
 use url::Url;
 
 use crate::models::{Platform, ResolveDiagnostics, ResolverError};
+use crate::net::validate_url_syntax;
 use crate::resolver::captions::ExtractedSubtitle;
 use crate::resolver::url_utils::{
     default_browser_headers, encode_url_component, extract_og_meta, follow_redirects_with_body,
     unescape_json_url, DESKTOP_CHROME_UA,
 };
 use crate::resolver::{ExtractedStream, ExtractedVideo, PlatformExtractor, ResolveContext};
+
+static RE_FB_REEL_ID: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"/(?:reel|reels|videos)/(\d+)").expect("valid fb reel id regex"));
+
+static RE_FB_STREAM_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
+    [
+        r#""browser_native_hd_url"\s*:\s*"([^"]+)""#,
+        r#""playable_url_quality_hd"\s*:\s*"([^"]+)""#,
+        r#""browser_native_sd_url"\s*:\s*"([^"]+)""#,
+        r#""playable_url"\s*:\s*"([^"]+)""#,
+    ]
+    .into_iter()
+    .map(|pat| Regex::new(pat).expect("valid fb stream regex"))
+    .collect()
+});
+
+static RE_FB_VIDEO_ID: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#""video_id"\s*:\s*"(\d+)""#).expect("valid fb video_id regex"));
+
+static RE_FB_DURATION_MS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#""playable_duration_in_ms"\s*:\s*(\d+)"#).expect("valid fb duration regex")
+});
+
+static RE_FB_OWNER_NAME: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#""owner"\s*:\s*\{[^}]*?"name"\s*:\s*"([^"]+)""#).expect("valid fb owner regex")
+});
+
+static RE_FB_CAPTION_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
+    [
+        r#""captions_url"\s*:\s*"([^"]+)""#,
+        r#""subtitle_url"\s*:\s*"([^"]+)""#,
+        r#""subtitles_url"\s*:\s*"([^"]+)""#,
+        r#""caption_url"\s*:\s*"([^"]+)""#,
+    ]
+    .into_iter()
+    .map(|pat| Regex::new(pat).expect("valid fb caption regex"))
+    .collect()
+});
 
 pub struct FacebookExtractor;
 
@@ -92,19 +132,25 @@ impl PlatformExtractor for FacebookExtractor {
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| format!("Facebook Reel {video_id}"));
 
-            let thumbnail_url = parsed.thumbnail_url.or(og.image);
+            let thumbnail_url = parsed
+                .thumbnail_url
+                .or(og.image)
+                .filter(|u| validate_url_syntax(u).is_ok());
 
-            let direct_stream = parsed.video_url.map(|stream_url| {
-                notes.push("extracted Facebook native HD/SD stream URL".to_string());
-                ExtractedStream {
-                    url: stream_url,
-                    headers: vec![
-                        ("User-Agent".to_string(), DESKTOP_CHROME_UA.to_string()),
-                        ("Referer".to_string(), "https://www.facebook.com/".to_string()),
-                    ],
-                    content_type: Some("video/mp4".to_string()),
-                }
-            });
+            let direct_stream = parsed
+                .video_url
+                .filter(|u| validate_url_syntax(u).is_ok())
+                .map(|stream_url| {
+                    notes.push("extracted Facebook native HD/SD stream URL".to_string());
+                    ExtractedStream {
+                        url: stream_url,
+                        headers: vec![
+                            ("User-Agent".to_string(), DESKTOP_CHROME_UA.to_string()),
+                            ("Referer".to_string(), "https://www.facebook.com/".to_string()),
+                        ],
+                        content_type: Some("video/mp4".to_string()),
+                    }
+                });
 
             if direct_stream.is_none() {
                 notes.push("no browser_native_*_url in HTML; using Facebook plugins/video.php embed fallback".to_string());
@@ -145,8 +191,7 @@ impl PlatformExtractor for FacebookExtractor {
 }
 
 pub fn extract_facebook_reel_id(url: &Url) -> Option<String> {
-    let re = Regex::new(r"/(?:reel|reels|videos)/(\d+)").ok()?;
-    if let Some(cap) = re.captures(url.path()) {
+    if let Some(cap) = RE_FB_REEL_ID.captures(url.path()) {
         return cap.get(1).map(|m| m.as_str().to_string());
     }
     for (k, v) in url.query_pairs() {
@@ -177,81 +222,64 @@ pub(crate) fn parse_facebook_html(html: &str) -> FacebookParsed {
     let mut out = FacebookParsed::default();
     let og = extract_og_meta(html);
 
-    let stream_patterns = [
-        r#""browser_native_hd_url"\s*:\s*"([^"]+)""#,
-        r#""playable_url_quality_hd"\s*:\s*"([^"]+)""#,
-        r#""browser_native_sd_url"\s*:\s*"([^"]+)""#,
-        r#""playable_url"\s*:\s*"([^"]+)""#,
-    ];
-
-    for pat in stream_patterns {
-        if let Ok(re) = Regex::new(pat) {
-            if let Some(cap) = re.captures(html) {
-                if let Some(m) = cap.get(1) {
-                    let candidate = unescape_json_url(m.as_str());
-                    if candidate.starts_with("http") {
-                        out.video_url = Some(candidate);
-                        break;
-                    }
+    for re in RE_FB_STREAM_PATTERNS.iter() {
+        if let Some(cap) = re.captures(html) {
+            if let Some(m) = cap.get(1) {
+                let candidate = unescape_json_url(m.as_str());
+                if validate_url_syntax(&candidate).is_ok() {
+                    out.video_url = Some(candidate);
+                    break;
                 }
             }
         }
     }
 
     if out.video_url.is_none() {
-        out.video_url = og.video.map(|v| unescape_json_url(&v));
+        out.video_url = og
+            .video
+            .map(|v| unescape_json_url(&v))
+            .filter(|v| validate_url_syntax(v).is_ok());
     }
 
-    if let Ok(re) = Regex::new(r#""video_id"\s*:\s*"(\d+)""#) {
-        if let Some(cap) = re.captures(html) {
-            out.video_id = cap.get(1).map(|m| m.as_str().to_string());
+    if let Some(cap) = RE_FB_VIDEO_ID.captures(html) {
+        out.video_id = cap.get(1).map(|m| m.as_str().to_string());
+    }
+
+    if let Some(cap) = RE_FB_DURATION_MS.captures(html) {
+        if let Some(ms) = cap.get(1).and_then(|m| m.as_str().parse::<f64>().ok()) {
+            out.duration_secs = Some((ms / 1000.0 * 10.0).round() / 10.0);
         }
     }
 
-    if let Ok(re) = Regex::new(r#""playable_duration_in_ms"\s*:\s*(\d+)"#) {
-        if let Some(cap) = re.captures(html) {
-            if let Some(ms) = cap.get(1).and_then(|m| m.as_str().parse::<f64>().ok()) {
-                out.duration_secs = Some((ms / 1000.0 * 10.0).round() / 10.0);
-            }
-        }
+    if let Some(cap) = RE_FB_OWNER_NAME.captures(html) {
+        out.author_name = cap.get(1).map(|m| m.as_str().to_string());
     }
 
-    if let Ok(re) = Regex::new(r#""owner"\s*:\s*\{[^}]*?"name"\s*:\s*"([^"]+)""#) {
-        if let Some(cap) = re.captures(html) {
-            out.author_name = cap.get(1).map(|m| m.as_str().to_string());
-        }
-    }
-
-    let caption_patterns = [
-        r#""captions_url"\s*:\s*"([^"]+)""#,
-        r#""subtitle_url"\s*:\s*"([^"]+)""#,
-        r#""subtitles_url"\s*:\s*"([^"]+)""#,
-        r#""caption_url"\s*:\s*"([^"]+)""#,
-    ];
-    for pat in caption_patterns {
-        if let Ok(re) = Regex::new(pat) {
-            for cap in re.captures_iter(html) {
-                if let Some(m) = cap.get(1) {
-                    let clean = unescape_json_url(m.as_str()).replace("&amp;", "&");
-                    if clean.starts_with("http")
-                        && !out.subtitle_tracks.iter().any(|t| t.url == clean)
-                    {
-                        let idx = out.subtitle_tracks.len();
-                        out.subtitle_tracks.push(ExtractedSubtitle {
-                            id: format!("fb-{idx}-captions"),
-                            url: clean,
-                            language: "und".to_string(),
-                            label: "Captions".to_string(),
-                            is_auto_generated: false,
-                            headers: Vec::new(),
-                        });
-                    }
+    for re in RE_FB_CAPTION_PATTERNS.iter() {
+        for cap in re.captures_iter(html) {
+            if let Some(m) = cap.get(1) {
+                let clean = unescape_json_url(m.as_str()).replace("&amp;", "&");
+                if validate_url_syntax(&clean).is_ok()
+                    && !out.subtitle_tracks.iter().any(|t| t.url == clean)
+                {
+                    let idx = out.subtitle_tracks.len();
+                    out.subtitle_tracks.push(ExtractedSubtitle {
+                        id: format!("fb-{idx}-captions"),
+                        url: clean,
+                        language: "und".to_string(),
+                        label: "Captions".to_string(),
+                        is_auto_generated: false,
+                        headers: Vec::new(),
+                    });
                 }
             }
         }
     }
 
-    out.thumbnail_url = og.image;
+    out.thumbnail_url = og
+        .image
+        .map(|u| unescape_json_url(&u))
+        .filter(|u| validate_url_syntax(u).is_ok());
     out.title = og.title.or(og.description);
     out
 }

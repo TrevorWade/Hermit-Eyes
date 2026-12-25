@@ -1,18 +1,24 @@
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::LazyLock;
 
 use regex::Regex;
+use reqwest::header::{HeaderValue, USER_AGENT};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use url::Url;
 
 use crate::models::{Platform, ResolveDiagnostics, ResolverError};
+use crate::net::{read_text_limited, validate_url_syntax, MAX_JSON_BYTES};
 use crate::resolver::captions::ExtractedSubtitle;
 use crate::resolver::url_utils::{
     classify_reqwest_error, default_browser_headers, encode_url_component,
-    follow_redirects_with_body, DESKTOP_CHROME_UA,
+    resolve_redirect_location_only, DESKTOP_CHROME_UA,
 };
 use crate::resolver::{ExtractedStream, ExtractedVideo, PlatformExtractor, ResolveContext};
+
+static RE_VALID_YT_ID: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_-]{11}$").expect("valid YouTube ID regex"));
 
 pub struct YouTubeExtractor;
 
@@ -97,7 +103,7 @@ impl PlatformExtractor for YouTubeExtractor {
             if let Some((id, is_short)) = extract_youtube_video_id(&target_url) {
                 notes.push(format!("parsed video_id={id} is_short={is_short}"));
             } else {
-                let (final_url, chain, _status, _body) = follow_redirects_with_body(
+                let (final_url, chain, _status) = resolve_redirect_location_only(
                     ctx.client,
                     ctx.original_url,
                     default_browser_headers(),
@@ -227,15 +233,17 @@ impl PlatformExtractor for YouTubeExtractor {
             let thumbnail_url = parsed
                 .thumbnail_url
                 .or_else(|| oembed.as_ref().and_then(|o| o.thumbnail_url.clone()))
+                .filter(|u| validate_url_syntax(u).is_ok())
                 .or_else(|| Some(format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg")));
 
-            let direct_stream = parsed.stream_url.map(|url| {
-                ExtractedStream {
+            let direct_stream = parsed
+                .stream_url
+                .filter(|u| validate_url_syntax(u).is_ok())
+                .map(|url| ExtractedStream {
                     url,
                     headers: vec![("User-Agent".to_string(), stream_ua.to_string())],
                     content_type: parsed.content_type.or_else(|| Some("video/mp4".to_string())),
-                }
-            });
+                });
 
             if direct_stream.is_none() {
                 notes.push("no progressive MP4 URL from InnerTube; using youtube-nocookie embed fallback".to_string());
@@ -269,11 +277,17 @@ async fn fetch_youtube_oembed(client: &reqwest::Client, video_id: &str) -> Optio
         "https://www.youtube.com/oembed?url={}&format=json",
         encode_url_component(&target)
     );
-    let resp = client.get(&endpoint).send().await.ok()?;
+    let resp = client
+        .get(&endpoint)
+        .header(USER_AGENT, HeaderValue::from_static(DESKTOP_CHROME_UA))
+        .send()
+        .await
+        .ok()?;
     if !resp.status().is_success() {
         return None;
     }
-    resp.json::<YouTubeOEmbed>().await.ok()
+    let body = read_text_limited(resp, MAX_JSON_BYTES).await.ok()?;
+    serde_json::from_str::<YouTubeOEmbed>(&body).ok()
 }
 
 async fn fetch_innertube_player(
@@ -321,10 +335,9 @@ async fn fetch_innertube_player(
         .map_err(|e| classify_reqwest_error("YouTube player request failed", &e))?;
 
     let status = resp.status().as_u16();
-    let body = resp
-        .text()
+    let body = read_text_limited(resp, MAX_JSON_BYTES)
         .await
-        .map_err(|e| classify_reqwest_error("reading YouTube player response failed", &e))?;
+        .map_err(|e| ResolverError::NetworkError(format!("reading YouTube player response failed: {e}")))?;
 
     Ok((status, body))
 }
@@ -346,11 +359,10 @@ async fn probe_youtube_stream(
 
 pub fn extract_youtube_video_id(url: &Url) -> Option<(String, bool)> {
     let host = url.host_str()?.to_ascii_lowercase();
-    let valid_id = Regex::new(r"^[A-Za-z0-9_-]{11}$").ok()?;
 
     if host == "youtu.be" {
         let seg = url.path_segments()?.next()?.trim();
-        if valid_id.is_match(seg) {
+        if RE_VALID_YT_ID.is_match(seg) {
             return Some((seg.to_string(), true));
         }
     }
@@ -363,11 +375,11 @@ pub fn extract_youtube_video_id(url: &Url) -> Option<(String, bool)> {
     if segments.len() >= 2 {
         match segments[0] {
             "shorts" => {
-                if valid_id.is_match(segments[1]) {
+                if RE_VALID_YT_ID.is_match(segments[1]) {
                     return Some((segments[1].to_string(), true));
                 }
             }
-            "embed" | "live" | "v" if valid_id.is_match(segments[1]) => {
+            "embed" | "live" | "v" if RE_VALID_YT_ID.is_match(segments[1]) => {
                 return Some((segments[1].to_string(), false));
             }
             _ => {}
@@ -375,7 +387,7 @@ pub fn extract_youtube_video_id(url: &Url) -> Option<(String, bool)> {
     }
 
     for (k, v) in url.query_pairs() {
-        if k == "v" && valid_id.is_match(v.as_ref()) {
+        if k == "v" && RE_VALID_YT_ID.is_match(v.as_ref()) {
             return Some((v.to_string(), false));
         }
     }
@@ -417,6 +429,7 @@ pub(crate) fn parse_innertube_response(raw_json: &str) -> YouTubeParsed {
                 .last()
                 .and_then(|t| t.get("url"))
                 .and_then(|u| u.as_str())
+                .filter(|u| validate_url_syntax(u).is_ok())
                 .map(|s| s.to_string());
         }
     }
@@ -431,6 +444,9 @@ pub(crate) fn parse_innertube_response(raw_json: &str) -> YouTubeParsed {
             let Some(url_str) = fmt.get("url").and_then(|u| u.as_str()) else {
                 continue;
             };
+            if validate_url_syntax(url_str).is_err() {
+                continue;
+            }
             let mime = fmt
                 .get("mimeType")
                 .and_then(|m| m.as_str())
@@ -460,7 +476,7 @@ pub(crate) fn parse_innertube_response(raw_json: &str) -> YouTubeParsed {
             let Some(base_url) = tr.get("baseUrl").and_then(|u| u.as_str()) else {
                 continue;
             };
-            if !base_url.starts_with("http") {
+            if validate_url_syntax(base_url).is_err() {
                 continue;
             }
             let url = if base_url.contains("fmt=") {

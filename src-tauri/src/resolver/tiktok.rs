@@ -1,20 +1,29 @@
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::LazyLock;
 
 use regex::Regex;
-use reqwest::header::{HeaderMap, HeaderValue, REFERER};
+use reqwest::header::{HeaderValue, REFERER, USER_AGENT};
 use scraper::{Html, Selector};
 use serde::Deserialize;
 use serde_json::Value;
 use url::Url;
 
 use crate::models::{Platform, ResolveDiagnostics, ResolverError};
+use crate::net::{read_text_limited, validate_url_syntax, MAX_JSON_BYTES};
 use crate::resolver::captions::ExtractedSubtitle;
 use crate::resolver::url_utils::{
     collect_cookies_for_url, default_browser_headers, encode_url_component, extract_og_meta,
     follow_redirects_with_body, unescape_json_url, DESKTOP_CHROME_UA,
 };
 use crate::resolver::{ExtractedStream, ExtractedVideo, PlatformExtractor, ResolveContext};
+
+static RE_VIDEO_ID: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"/(?:video|v|photo)/(\d+)").expect("valid tiktok id regex"));
+static RE_HANDLE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"/@([A-Za-z0-9._-]+)").expect("valid tiktok handle regex"));
+static RE_PLAY_ADDR: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#""playAddr"\s*:\s*"([^"]+)""#).expect("valid playAddr regex"));
 
 pub struct TikTokExtractor;
 
@@ -124,13 +133,17 @@ impl PlatformExtractor for TikTokExtractor {
                 .thumbnail_url
                 .take()
                 .or_else(|| oembed.as_ref().and_then(|o| o.thumbnail_url.clone()))
-                .or(og.image);
+                .or(og.image)
+                .filter(|u| validate_url_syntax(u).is_ok());
 
             let embed_url = format!(
                 "https://www.tiktok.com/player/v1/{video_id}?autoplay=1&music_info=1&description=1"
             );
 
-            let direct_stream = parsed.video_url.map(|stream_url| {
+            let direct_stream = parsed
+                .video_url
+                .filter(|u| validate_url_syntax(u).is_ok())
+                .map(|stream_url| {
                 notes.push("extracted TikTok direct playAddr stream".to_string());
                 let mut stream_headers = vec![
                     ("User-Agent".to_string(), DESKTOP_CHROME_UA.to_string()),
@@ -197,20 +210,20 @@ async fn fetch_tiktok_oembed(client: &reqwest::Client, canonical_url: &str) -> O
     );
     let resp = client
         .get(&endpoint)
-        .headers(HeaderMap::new())
+        .header(USER_AGENT, HeaderValue::from_static(DESKTOP_CHROME_UA))
         .send()
         .await
         .ok()?;
     if !resp.status().is_success() {
         return None;
     }
-    resp.json::<TikTokOEmbed>().await.ok()
+    let body = read_text_limited(resp, MAX_JSON_BYTES).await.ok()?;
+    serde_json::from_str::<TikTokOEmbed>(&body).ok()
 }
 
 pub fn extract_tiktok_video_id(url: &Url) -> Option<String> {
     let path = url.path();
-    let re = Regex::new(r"/(?:video|v|photo)/(\d+)").ok()?;
-    if let Some(cap) = re.captures(path) {
+    if let Some(cap) = RE_VIDEO_ID.captures(path) {
         return cap.get(1).map(|m| m.as_str().to_string());
     }
     for (k, v) in url.query_pairs() {
@@ -222,8 +235,8 @@ pub fn extract_tiktok_video_id(url: &Url) -> Option<String> {
 }
 
 pub fn extract_tiktok_handle(url: &Url) -> Option<String> {
-    let re = Regex::new(r"/@([A-Za-z0-9._-]+)").ok()?;
-    re.captures(url.path())
+    RE_HANDLE
+        .captures(url.path())
         .and_then(|c| c.get(1))
         .map(|m| m.as_str().to_string())
 }
@@ -264,13 +277,11 @@ pub(crate) fn parse_tiktok_rehydration_html(html: &str) -> TikTokParsed {
     }
 
     if out.video_url.is_none() {
-        if let Ok(re) = Regex::new(r#""playAddr"\s*:\s*"([^"]+)""#) {
-            if let Some(cap) = re.captures(html) {
-                if let Some(m) = cap.get(1) {
-                    let candidate = unescape_json_url(m.as_str());
-                    if candidate.starts_with("http") {
-                        out.video_url = Some(candidate);
-                    }
+        if let Some(cap) = RE_PLAY_ADDR.captures(html) {
+            if let Some(m) = cap.get(1) {
+                let candidate = unescape_json_url(m.as_str());
+                if validate_url_syntax(&candidate).is_ok() {
+                    out.video_url = Some(candidate);
                 }
             }
         }
@@ -311,7 +322,8 @@ fn populate_from_item_struct(item: &Value, out: &mut TikTokParsed) {
             .get("originCover")
             .or_else(|| video.get("cover"))
             .and_then(|v| v.as_str())
-            .map(unescape_json_url);
+            .map(unescape_json_url)
+            .filter(|u| validate_url_syntax(u).is_ok());
 
         out.video_url = extract_play_addr_from_video_obj(video);
         extract_tiktok_subtitles(video, &mut out.subtitle_tracks);
@@ -325,7 +337,7 @@ fn push_tiktok_subtitle_candidate(
     is_auto_generated: bool,
 ) {
     let url = unescape_json_url(url_raw);
-    if !url.starts_with("http") || tracks.iter().any(|t| t.url == url) {
+    if validate_url_syntax(&url).is_err() || tracks.iter().any(|t| t.url == url) {
         return;
     }
     let clean_lang = if language.trim().is_empty() {
@@ -417,7 +429,7 @@ fn extract_play_addr_from_video_obj(video: &Value) -> Option<String> {
     if let Some(play_addr) = video.get("playAddr") {
         if let Some(s) = play_addr.as_str() {
             let clean = unescape_json_url(s);
-            if clean.starts_with("http") {
+            if validate_url_syntax(&clean).is_ok() {
                 return Some(clean);
             }
         }
@@ -425,7 +437,7 @@ fn extract_play_addr_from_video_obj(video: &Value) -> Option<String> {
             for item in list {
                 if let Some(s) = item.as_str() {
                     let clean = unescape_json_url(s);
-                    if clean.starts_with("http") {
+                    if validate_url_syntax(&clean).is_ok() {
                         return Some(clean);
                     }
                 }
@@ -443,7 +455,7 @@ fn extract_play_addr_from_video_obj(video: &Value) -> Option<String> {
                 for item in list {
                     if let Some(s) = item.as_str() {
                         let clean = unescape_json_url(s);
-                        if clean.starts_with("http") {
+                        if validate_url_syntax(&clean).is_ok() {
                             return Some(clean);
                         }
                     }
@@ -454,7 +466,7 @@ fn extract_play_addr_from_video_obj(video: &Value) -> Option<String> {
 
     if let Some(dl) = video.get("downloadAddr").and_then(|v| v.as_str()) {
         let clean = unescape_json_url(dl);
-        if clean.starts_with("http") {
+        if validate_url_syntax(&clean).is_ok() {
             return Some(clean);
         }
     }
