@@ -62,7 +62,7 @@ export function EmbedFallbackPlayer({
             type="button"
             onClick={onRetryDirect}
             disabled={isRecovering}
-            className="inline-flex items-center gap-1 rounded-lg border border-white/[0.1] bg-surface-2 px-2.5 py-1 text-[11px] font-medium text-slate-200 transition hover:border-white/25 hover:text-white disabled:opacity-45"
+            className="inline-flex min-h-[44px] items-center gap-1 rounded-lg border border-white/[0.1] bg-surface-2 px-2.5 py-1 text-[11px] font-medium text-slate-200 transition hover:border-white/25 hover:text-white disabled:opacity-45 md:min-h-0"
           >
             <RefreshCw
               className={`h-3 w-3 ${isRecovering ? "animate-spin" : ""}`}
@@ -73,7 +73,7 @@ export function EmbedFallbackPlayer({
             <button
               type="button"
               onClick={onSwitchToDirect}
-              className="inline-flex items-center gap-1 rounded-lg border border-white/[0.1] bg-surface-2 px-2.5 py-1 text-[11px] font-medium text-slate-200 transition hover:border-white/25 hover:text-white"
+              className="inline-flex min-h-[44px] items-center gap-1 rounded-lg border border-white/[0.1] bg-surface-2 px-2.5 py-1 text-[11px] font-medium text-slate-200 transition hover:border-white/25 hover:text-white md:min-h-0"
             >
               <Tv className="h-3 w-3" />
               <span>Direct</span>
@@ -147,7 +147,7 @@ export function EmbedFallbackPlayer({
             href={safeOriginalUrl}
             target="_blank"
             rel="noreferrer"
-            className="inline-flex items-center gap-1 text-neon-blue hover:underline"
+            className="inline-flex min-h-[44px] items-center gap-1 text-neon-blue hover:underline md:min-h-0"
           >
             <span>Open Original</span>
             <ExternalLink className="h-3 w-3" />

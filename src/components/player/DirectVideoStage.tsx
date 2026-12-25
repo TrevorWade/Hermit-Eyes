@@ -31,6 +31,7 @@ export interface DirectVideoStageProps {
   autoAdvance: boolean;
   isSingleVideoQueue: boolean;
   hasNextInQueue: boolean;
+  canSwipeVertically?: boolean;
   playbackSpeed: number;
   muted: boolean;
   volume: number;
@@ -88,6 +89,7 @@ export function DirectVideoStage({
   autoAdvance,
   isSingleVideoQueue,
   hasNextInQueue,
+  canSwipeVertically = true,
   playbackSpeed,
   muted,
   volume,
@@ -270,7 +272,11 @@ export function DirectVideoStage({
   };
 
   return (
-    <div className="relative h-full w-full touch-pan-x">
+    <div
+      className={`relative h-full w-full${
+        canSwipeVertically ? " touch-pan-x" : ""
+      }`}
+    >
       <video
         ref={videoRef}
         key={`${media.id}::${media.stream_proxy_url ?? ""}::${reloadNonce}`}

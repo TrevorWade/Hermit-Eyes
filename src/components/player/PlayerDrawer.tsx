@@ -242,7 +242,7 @@ export function PlayerDrawer({
                         className="h-full w-full object-cover"
                       />
                     ) : (
-                      <div className="flex h-full w-full items-center justify-center font-mono text-[10px] text-slate-600">
+                      <div className="flex h-full w-full items-center justify-center font-mono text-[10px] text-slate-400">
                         9:16
                       </div>
                     )}

@@ -73,11 +73,12 @@ describe("PlayerControls", () => {
     }
   });
 
-  it("renders overflow menu with role=menu / role=menuitem and restores focus on Escape", () => {
+  it("renders overflow menu with role=menu / role=menuitem, supports ArrowUp/ArrowDown roving focus, and restores focus on Escape", () => {
     const onCloseMenu = vi.fn();
     renderControls({
       menuOpen: true,
       onCloseMenu,
+      captionsUnavailable: true,
       captionTracks: [
         { id: "en", label: "English", language: "en", is_auto_generated: false },
         { id: "es", label: "Spanish", language: "es", is_auto_generated: false },
@@ -88,7 +89,33 @@ describe("PlayerControls", () => {
     const trigger = screen.getByRole("button", { name: /player options/i });
     const menu = screen.getByRole("menu");
     const items = within(menu).getAllByRole("menuitem");
-    expect(items.length).toBeGreaterThanOrEqual(2);
+    expect(items.length).toBeGreaterThanOrEqual(4);
+
+    // Every direct child of role="menu" must be menuitem, group, or none
+    for (const child of Array.from(menu.children)) {
+      const role = child.getAttribute("role");
+      expect(["menuitem", "group", "none"]).toContain(role);
+    }
+
+    expect(document.activeElement).toBe(items[0]);
+
+    fireEvent.keyDown(menu, { key: "ArrowDown" });
+    expect(document.activeElement).toBe(items[1]);
+
+    fireEvent.keyDown(menu, { key: "ArrowUp" });
+    expect(document.activeElement).toBe(items[0]);
+
+    // Wrap backwards from first to last
+    fireEvent.keyDown(menu, { key: "ArrowUp" });
+    expect(document.activeElement).toBe(items[items.length - 1]);
+
+    // Wrap forwards from last to first
+    fireEvent.keyDown(menu, { key: "ArrowDown" });
+    expect(document.activeElement).toBe(items[0]);
+
+    // Static status notes should not sit inside role="menu"
+    expect(within(menu).queryByText(/streaming directly/i)).toBeNull();
+    expect(screen.getByText(/streaming directly/i)).toBeInTheDocument();
 
     fireEvent.keyDown(menu, { key: "Escape" });
 
@@ -184,7 +211,7 @@ describe("PlayerControls", () => {
       screen.getByText("Clear of controls").parentElement;
 
     expect(getWrapper()?.className).toContain("bottom-32");
-    expect(getWrapper()?.className).toContain("md:bottom-24");
+    expect(getWrapper()?.className).toContain("md:bottom-28");
 
     rerender(
       <PlayerControls
@@ -228,6 +255,6 @@ describe("PlayerControls", () => {
     );
 
     expect(getWrapper()?.className).toContain("bottom-36");
-    expect(getWrapper()?.className).toContain("md:bottom-28");
+    expect(getWrapper()?.className).toContain("md:bottom-32");
   });
 });

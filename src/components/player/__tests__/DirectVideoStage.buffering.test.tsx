@@ -38,7 +38,9 @@ function makeMedia(): ResolvedMedia {
   };
 }
 
-function renderStage() {
+function renderStage(
+  overrides: Partial<React.ComponentProps<typeof DirectVideoStage>> = {}
+) {
   const videoRef = createRef<HTMLVideoElement>();
   const pendingSeekRef = { current: null as number | null };
 
@@ -94,6 +96,7 @@ function renderStage() {
       onVideoError={vi.fn()}
       onSaveProgress={vi.fn()}
       onNext={vi.fn()}
+      {...overrides}
     />
   );
 
@@ -143,5 +146,16 @@ describe("DirectVideoStage buffering", () => {
     fireEvent.timeUpdate(video);
 
     expect(screen.queryByRole("status", { name: /buffering video/i })).toBeNull();
+  });
+
+  it("gates touch-pan-x on canSwipeVertically", () => {
+    const defaultRender = renderStage();
+    expect(defaultRender.video.parentElement?.className).toContain("touch-pan-x");
+    defaultRender.unmount();
+
+    const singleRender = renderStage({ canSwipeVertically: false });
+    expect(singleRender.video.parentElement?.className).not.toContain(
+      "touch-pan-x"
+    );
   });
 });

@@ -154,7 +154,7 @@ export function VideoCard({ video, onPlay }: VideoCardProps) {
           <p className="truncate text-[11px] text-slate-400">{creatorLabel}</p>
         </div>
 
-        <div className="flex items-center justify-between gap-1.5 border-t border-white/[0.06] pt-2">
+        <div className="flex flex-wrap items-center justify-between gap-1.5 border-t border-white/[0.06] pt-2">
           <OfflineProgressButton
             compact
             isCached={video.is_cached_offline}

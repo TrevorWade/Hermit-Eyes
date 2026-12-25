@@ -235,7 +235,9 @@ export function SettingsView() {
               </span>
               <div className="min-w-0 space-y-0.5">
                 <p className="text-xs font-medium text-white">
-                  Android Share Sheet Intake
+                  {health.target_os === "ios"
+                    ? "iOS Share Sheet Intake"
+                    : "Android Share Sheet Intake"}
                 </p>
                 <p className="text-[11px] leading-relaxed text-slate-400">
                   Desktop clipboard auto-detect and global hotkeys are replaced

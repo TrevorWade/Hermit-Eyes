@@ -419,6 +419,7 @@ export function VerticalFeedPlayer() {
               autoAdvance={autoAdvance}
               isSingleVideoQueue={isSingleVideoQueue}
               hasNextInQueue={hasNextInQueue}
+              canSwipeVertically={queueIds.length > 1}
               playbackSpeed={playbackSpeed}
               muted={muted}
               volume={volume}
@@ -495,7 +496,7 @@ export function VerticalFeedPlayer() {
           aria-expanded={showMobileDrawer}
           aria-controls="player-drawer"
           onClick={() => setShowMobileDrawer((open) => !open)}
-          className="flex w-full max-w-[400px] items-center justify-between rounded-2xl border border-white/[0.08] bg-surface-1 px-4 py-2.5 text-xs font-medium text-slate-200 transition hover:border-white/20 lg:hidden"
+          className="flex min-h-[44px] w-full max-w-[400px] items-center justify-between rounded-2xl border border-white/[0.08] bg-surface-1 px-4 py-2.5 text-xs font-medium text-slate-200 transition hover:border-white/20 md:min-h-0 lg:hidden"
         >
           <span className="flex items-center gap-2">
             <ListVideo className="h-4 w-4 text-neon-blue" />

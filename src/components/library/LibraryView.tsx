@@ -273,7 +273,7 @@ export function LibraryView() {
                 setSort(e.target.value as VideoSort);
                 refreshLibraryNow();
               }}
-              className="bg-transparent text-[11px] font-medium text-slate-200 outline-none"
+              className="h-full min-h-[44px] bg-transparent text-[11px] font-medium text-slate-200 outline-none md:min-h-0"
             >
               {SORT_OPTIONS.map((opt) => (
                 <option

@@ -75,6 +75,25 @@ describe("SettingsView", () => {
     expect(screen.getByText("Android Share Sheet Intake")).toBeInTheDocument();
   });
 
+  it("shows iOS Share Sheet wording on ios", () => {
+    useAppStore.setState({
+      health: {
+        app_name: "Hermit Eyes",
+        target_os: "ios",
+        target_arch: "aarch64",
+        rust_version_note: "1.80",
+        fts5_enabled: true,
+      },
+    });
+
+    render(<SettingsView />);
+
+    expect(screen.getByText("iOS Share Sheet Intake")).toBeInTheDocument();
+    expect(
+      screen.queryByText("Android Share Sheet Intake")
+    ).not.toBeInTheDocument();
+  });
+
   it("renders Clipboard Auto-Detect and Global Hotkey controls on windows", () => {
     useAppStore.setState({
       health: {

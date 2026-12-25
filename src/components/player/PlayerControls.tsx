@@ -107,7 +107,9 @@ export function PlayerControls({
 
   useEffect(() => {
     if (menuOpen) {
-      menuRef.current?.querySelector<HTMLButtonElement>('[role="menuitem"]')?.focus();
+      menuRef.current
+        ?.querySelector<HTMLButtonElement>('[role="menuitem"]:not(:disabled)')
+        ?.focus();
     }
   }, [menuOpen]);
 
@@ -118,8 +120,8 @@ export function PlayerControls({
           className={`pointer-events-none absolute inset-x-3 z-10 flex justify-center transition-all duration-200 ${
             showOverlay
               ? captionsUnavailable
-                ? "bottom-36 md:bottom-28"
-                : "bottom-32 md:bottom-24"
+                ? "bottom-36 md:bottom-32"
+                : "bottom-32 md:bottom-28"
               : "bottom-4"
           }`}
         >
@@ -150,11 +152,35 @@ export function PlayerControls({
         <div
           className="relative shrink-0"
           onKeyDown={(e) => {
-            if (menuOpen && e.key === "Escape") {
+            if (!menuOpen) return;
+            if (e.key === "Escape") {
               e.preventDefault();
               e.stopPropagation();
               onCloseMenu();
               menuTriggerRef.current?.focus();
+              return;
+            }
+            if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+              const items = Array.from(
+                menuRef.current?.querySelectorAll<HTMLButtonElement>(
+                  '[role="menuitem"]:not(:disabled)'
+                ) ?? []
+              );
+              if (items.length === 0) return;
+              e.preventDefault();
+              e.stopPropagation();
+              const currentIndex = items.indexOf(
+                document.activeElement as HTMLButtonElement
+              );
+              const nextIndex =
+                e.key === "ArrowDown"
+                  ? currentIndex === -1
+                    ? 0
+                    : (currentIndex + 1) % items.length
+                  : currentIndex <= 0
+                  ? items.length - 1
+                  : currentIndex - 1;
+              items[nextIndex].focus();
             }
           }}
         >
@@ -174,74 +200,82 @@ export function PlayerControls({
           </button>
 
           {menuOpen && (
-            <div
-              ref={menuRef}
-              role="menu"
-              aria-label="Player options menu"
-              className="absolute right-0 top-12 z-30 w-56 overflow-hidden rounded-xl border border-white/[0.12] bg-surface-1/95 p-1.5 text-xs shadow-2xl backdrop-blur-md md:top-10"
-            >
-              <button
-                type="button"
-                role="menuitem"
-                onClick={() => {
-                  onCloseMenu();
-                  onRetryDirect();
-                }}
-                disabled={isRecovering}
-                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left font-medium text-slate-200 transition hover:bg-white/[0.08] hover:text-white disabled:opacity-45"
+            <div className="absolute right-0 top-12 z-30 w-56 overflow-hidden rounded-xl border border-white/[0.12] bg-surface-1/95 p-1.5 text-xs shadow-2xl backdrop-blur-md md:top-10">
+              <div
+                ref={menuRef}
+                role="menu"
+                aria-label="Player options menu"
               >
-                <RefreshCw
-                  className={`h-3.5 w-3.5 text-neon-blue ${
-                    isRecovering ? "animate-spin" : ""
-                  }`}
-                />
-                <span>Refresh stream</span>
-              </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    onCloseMenu();
+                    onRetryDirect();
+                  }}
+                  disabled={isRecovering}
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left font-medium text-slate-200 transition hover:bg-white/[0.08] hover:text-white disabled:opacity-45"
+                >
+                  <RefreshCw
+                    className={`h-3.5 w-3.5 text-neon-blue ${
+                      isRecovering ? "animate-spin" : ""
+                    }`}
+                  />
+                  <span>Refresh stream</span>
+                </button>
 
-              <button
-                type="button"
-                role="menuitem"
-                onClick={() => {
-                  onCloseMenu();
-                  onSwitchToEmbed();
-                }}
-                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left font-medium text-slate-200 transition hover:bg-white/[0.08] hover:text-white"
-              >
-                <Tv className="h-3.5 w-3.5 text-slate-300" />
-                <span>Switch to embed player</span>
-              </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    onCloseMenu();
+                    onSwitchToEmbed();
+                  }}
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left font-medium text-slate-200 transition hover:bg-white/[0.08] hover:text-white"
+                >
+                  <Tv className="h-3.5 w-3.5 text-slate-300" />
+                  <span>Switch to embed player</span>
+                </button>
 
-              {captionTracks.length > 1 && (
-                <div className="mt-1 border-t border-white/[0.08] pt-1">
-                  <p className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
-                    Captions
-                  </p>
-                  <div className="max-h-36 overflow-y-auto">
-                    {captionTracks.map((track) => {
-                      const active = selectedCaptionTrackId === track.id;
-                      return (
-                        <button
-                          key={track.id}
-                          type="button"
-                          role="menuitem"
-                          onClick={() => {
-                            onSelectCaptionTrack(track.id);
-                            onCloseMenu();
-                          }}
-                          className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left transition ${
-                            active
-                              ? "bg-neon-blue/15 text-neon-blue"
-                              : "text-slate-300 hover:bg-white/[0.06] hover:text-white"
-                          }`}
-                        >
-                          <span className="truncate">{track.label}</span>
-                          {active && <Check className="h-3.5 w-3.5 shrink-0" />}
-                        </button>
-                      );
-                    })}
+                {captionTracks.length > 1 && (
+                  <div
+                    role="group"
+                    aria-label="Captions"
+                    className="mt-1 border-t border-white/[0.08] pt-1"
+                  >
+                    <p
+                      role="none"
+                      className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400"
+                    >
+                      Captions
+                    </p>
+                    <div role="none" className="max-h-36 overflow-y-auto">
+                      {captionTracks.map((track) => {
+                        const active = selectedCaptionTrackId === track.id;
+                        return (
+                          <button
+                            key={track.id}
+                            type="button"
+                            role="menuitem"
+                            onClick={() => {
+                              onSelectCaptionTrack(track.id);
+                              onCloseMenu();
+                            }}
+                            className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left transition ${
+                              active
+                                ? "bg-neon-blue/15 text-neon-blue"
+                                : "text-slate-300 hover:bg-white/[0.06] hover:text-white"
+                            }`}
+                          >
+                            <span className="truncate">{track.label}</span>
+                            {active && <Check className="h-3.5 w-3.5 shrink-0" />}
+                          </button>
+                        );
+                      })}
+                    </div>
                   </div>
-                </div>
-              )}
+                )}
+              </div>
 
               {captionsUnavailable && (
                 <div className="mt-1 border-t border-white/[0.08] px-2.5 py-1.5 text-[11px] text-slate-400">

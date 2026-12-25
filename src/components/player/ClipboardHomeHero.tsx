@@ -113,7 +113,7 @@ export function ClipboardHomeHero({
                   type="button"
                   onClick={onDismissOffer}
                   aria-label="Dismiss detected link"
-                  className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-slate-400 transition hover:bg-white/[0.08] hover:text-white"
+                  className="flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-lg text-slate-400 transition hover:bg-white/[0.08] hover:text-white md:min-h-0 md:min-w-0 md:h-7 md:w-7"
                 >
                   <X className="h-3.5 w-3.5" />
                 </button>
@@ -148,7 +148,7 @@ export function ClipboardHomeHero({
                 type="button"
                 onClick={onDismissError}
                 aria-label="Dismiss error"
-                className="shrink-0 rounded p-0.5 text-rose-300 hover:text-white"
+                className="flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded p-0.5 text-rose-300 hover:text-white md:min-h-0 md:min-w-0"
               >
                 <X className="h-3.5 w-3.5" />
               </button>

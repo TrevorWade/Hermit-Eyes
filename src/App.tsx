@@ -314,6 +314,7 @@ function App() {
       normalizeComparableUrl(activeMedia.original_url) === normalizedOffer ||
       normalizeComparableUrl(activeMedia.canonical_url) === normalizedOffer;
     if (matchesActive) {
+      setDismissedClipboardUrl(clipboardOffer.url);
       setClipboardOffer(null);
     }
   }, [activeMedia, clipboardOffer]);
@@ -348,7 +349,7 @@ function App() {
                   setDismissedBootstrapError(null);
                   void bootstrap();
                 }}
-                className="rounded-lg border border-rose-400/40 bg-black/50 px-2.5 py-1 text-[11px] font-medium text-rose-100 hover:bg-black/80"
+                className="min-h-[44px] rounded-lg border border-rose-400/40 bg-black/50 px-2.5 py-1 text-[11px] font-medium text-rose-100 hover:bg-black/80 md:min-h-0"
               >
                 Retry
               </button>
@@ -380,7 +381,7 @@ function App() {
                   setActiveView("library");
                   void refreshLibrary();
                 }}
-                className="rounded-lg border border-amber-400/40 bg-black/50 px-2.5 py-1 text-[11px] font-medium text-amber-100 hover:bg-black/80"
+                className="min-h-[44px] rounded-lg border border-amber-400/40 bg-black/50 px-2.5 py-1 text-[11px] font-medium text-amber-100 hover:bg-black/80 md:min-h-0"
               >
                 Browse Offline Videos
               </button>
@@ -410,7 +411,7 @@ function App() {
               <button
                 type="button"
                 onClick={() => handlePlayOffer(clipboardOffer.url)}
-                className="rounded-lg bg-cta-fill px-2.5 py-1 text-[11px] font-semibold text-white transition hover:bg-cta-hover"
+                className="min-h-[44px] rounded-lg bg-cta-fill px-2.5 py-1 text-[11px] font-semibold text-white transition hover:bg-cta-hover md:min-h-0"
               >
                 Play Copied Link
               </button>
@@ -428,6 +429,7 @@ function App() {
 
         <main
           id="main-content"
+          tabIndex={-1}
           className="safe-px flex min-w-0 flex-1 flex-col"
         >
           <ErrorBoundary

@@ -47,12 +47,23 @@ describe("ToastHost", () => {
     });
   });
 
-  it("mounts the aria-live polite container even when toasts is empty", () => {
+  it("mounts sibling polite and assertive aria-live regions even when toasts is empty without nesting", () => {
     const { container } = render(<ToastHost />);
-    const liveRegion = container.querySelector('[aria-live="polite"]');
-    expect(liveRegion).toBeInTheDocument();
-    expect(liveRegion).toHaveAttribute("aria-relevant", "additions text");
-    expect(liveRegion?.className).toContain("safe-area-inset-bottom");
+    const outer = container.firstElementChild as HTMLElement | null;
+    expect(outer).not.toBeNull();
+    expect(outer?.hasAttribute("aria-live")).toBe(false);
+    expect(outer?.className).toContain("safe-area-inset-bottom");
+
+    const politeRegion = container.querySelector('[aria-live="polite"]');
+    const assertiveRegion = container.querySelector('[aria-live="assertive"]');
+    expect(politeRegion).toBeInTheDocument();
+    expect(assertiveRegion).toBeInTheDocument();
+    expect(politeRegion).toHaveAttribute("aria-relevant", "additions text");
+    expect(assertiveRegion).toHaveAttribute("aria-relevant", "additions text");
+    expect(politeRegion?.querySelector("[aria-live]")).toBeNull();
+    expect(assertiveRegion?.querySelector("[aria-live]")).toBeNull();
+    expect(politeRegion?.contains(assertiveRegion)).toBe(false);
+    expect(assertiveRegion?.contains(politeRegion)).toBe(false);
   });
 
   it("uses top safe-area offset on mobile when playing media in feed view", () => {
@@ -61,13 +72,13 @@ describe("ToastHost", () => {
       activeView: "feed",
     });
     const { container } = render(<ToastHost />);
-    const liveRegion = container.querySelector('[aria-live="polite"]');
-    expect(liveRegion?.className).toContain(
+    const outer = container.firstElementChild as HTMLElement | null;
+    expect(outer?.className).toContain(
       "top-[calc(4rem+env(safe-area-inset-top,0px))]"
     );
   });
 
-  it("renders error and warning toasts with role=alert and rose/amber icons (not neon-pink)", () => {
+  it("renders error and warning toasts inside the assertive region with role=alert and rose/amber icons (not neon-pink)", () => {
     useAppStore.setState({
       toasts: [
         { id: "t1", message: "Stream failed", tone: "error" },
@@ -76,8 +87,14 @@ describe("ToastHost", () => {
     });
 
     const { container } = render(<ToastHost />);
+    const politeRegion = container.querySelector('[aria-live="polite"]');
+    const assertiveRegion = container.querySelector('[aria-live="assertive"]');
     const alerts = screen.getAllByRole("alert");
     expect(alerts).toHaveLength(2);
+    for (const alert of alerts) {
+      expect(assertiveRegion?.contains(alert)).toBe(true);
+      expect(politeRegion?.contains(alert)).toBe(false);
+    }
 
     expect(container.innerHTML).not.toContain("text-neon-pink");
     expect(alerts[0].querySelector("svg")?.getAttribute("class")).toContain(
@@ -88,7 +105,7 @@ describe("ToastHost", () => {
     );
   });
 
-  it("renders info and success toasts with role=status", () => {
+  it("renders info and success toasts inside the polite region with role=status", () => {
     useAppStore.setState({
       toasts: [
         { id: "t3", message: "Copied link", tone: "info" },
@@ -96,9 +113,15 @@ describe("ToastHost", () => {
       ],
     });
 
-    render(<ToastHost />);
+    const { container } = render(<ToastHost />);
+    const politeRegion = container.querySelector('[aria-live="polite"]');
+    const assertiveRegion = container.querySelector('[aria-live="assertive"]');
     const statuses = screen.getAllByRole("status");
     expect(statuses).toHaveLength(2);
+    for (const status of statuses) {
+      expect(politeRegion?.contains(status)).toBe(true);
+      expect(assertiveRegion?.contains(status)).toBe(false);
+    }
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 

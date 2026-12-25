@@ -118,7 +118,7 @@ export function QuickAddModal() {
                   inputRef.current?.focus();
                 }}
                 aria-label="Clear link input"
-                className="shrink-0 rounded-lg p-1.5 text-slate-400 transition hover:text-slate-200"
+                className="flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-lg p-1.5 text-slate-400 transition hover:text-slate-200 md:min-h-0 md:min-w-0"
               >
                 <X className="h-3.5 w-3.5" />
               </button>

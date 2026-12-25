@@ -162,4 +162,31 @@ describe("ConfirmActionButton", () => {
     });
     expect(screen.getByRole("button", { name: "Delete" })).toBeInTheDocument();
   });
+
+  it("enlarges compact mobile touch targets to >=44px while staying compact on desktop", () => {
+    render(
+      <ConfirmActionButton
+        compact
+        label="Delete"
+        confirmLabel="Confirm?"
+        onConfirm={vi.fn()}
+      />
+    );
+
+    const idleBtn = screen.getByRole("button", { name: "Delete" });
+    expect(idleBtn.className).toContain("min-h-[44px]");
+    expect(idleBtn.className).toContain("min-w-[44px]");
+    expect(idleBtn.className).toContain("justify-center");
+    expect(idleBtn.className).toContain("md:min-h-0");
+    expect(idleBtn.className).toContain("md:min-w-0");
+
+    fireEvent.click(idleBtn);
+
+    const armedBtn = screen.getByRole("button", { name: "Confirm?" });
+    expect(armedBtn.className).toContain("min-h-[44px]");
+    expect(armedBtn.className).toContain("min-w-[44px]");
+    expect(armedBtn.className).toContain("justify-center");
+    expect(armedBtn.className).toContain("md:min-h-0");
+    expect(armedBtn.className).toContain("md:min-w-0");
+  });
 });

@@ -201,8 +201,10 @@ export function ConfirmActionButton({
           }
         }}
         onMouseLeave={() => setArmed(false)}
-        className={`inline-flex items-center gap-1 rounded-lg border border-rose-500/50 bg-rose-500/20 font-semibold text-rose-200 transition hover:bg-rose-500/30 ${
-          compact ? "px-2 py-1 text-[10px]" : "px-3 py-1.5 text-xs"
+        className={`inline-flex items-center justify-center gap-1 rounded-lg border border-rose-500/50 bg-rose-500/20 font-semibold text-rose-200 transition hover:bg-rose-500/30 ${
+          compact
+            ? "min-h-[44px] min-w-[44px] px-2 py-1 text-[10px] md:min-h-0 md:min-w-0"
+            : "px-3 py-1.5 text-xs"
         }`}
       >
         {confirmLabel}
@@ -220,8 +222,10 @@ export function ConfirmActionButton({
         setArmed(true);
       }}
       title={label}
-      className={`inline-flex items-center gap-1.5 rounded-lg border border-white/[0.08] bg-surface-2 text-slate-400 transition hover:border-rose-500/40 hover:text-rose-300 disabled:opacity-40 ${
-        compact ? "p-1.5 text-[10px]" : "px-3 py-1.5 text-xs font-medium"
+      className={`inline-flex items-center justify-center gap-1.5 rounded-lg border border-white/[0.08] bg-surface-2 text-slate-400 transition hover:border-rose-500/40 hover:text-rose-300 disabled:opacity-40 ${
+        compact
+          ? "min-h-[44px] min-w-[44px] p-1.5 text-[10px] md:min-h-0 md:min-w-0"
+          : "px-3 py-1.5 text-xs font-medium"
       }`}
     >
       {icon}

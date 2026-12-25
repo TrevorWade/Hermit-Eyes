@@ -38,7 +38,7 @@ export function PlayerActionBar({
         <button
           type="button"
           onClick={onOpenCollections}
-          className="inline-flex items-center gap-1.5 rounded-xl border border-white/[0.08] bg-surface-2 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:border-white/25 hover:text-white"
+          className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-white/[0.08] bg-surface-2 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:border-white/25 hover:text-white md:min-h-0"
         >
           <FolderPlus className="h-3.5 w-3.5 text-slate-400" />
           <span>Collections</span>
@@ -48,7 +48,7 @@ export function PlayerActionBar({
             href={safeOriginalUrl}
             target="_blank"
             rel="noreferrer"
-            className="inline-flex items-center gap-1.5 rounded-xl border border-white/[0.08] bg-surface-2 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:border-white/25 hover:text-white"
+            className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-white/[0.08] bg-surface-2 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:border-white/25 hover:text-white md:min-h-0"
           >
             <ExternalLink className="h-3.5 w-3.5 text-neon-blue" />
             <span>Original</span>

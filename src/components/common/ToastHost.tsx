@@ -19,43 +19,63 @@ export function ToastHost() {
     ? "top-[calc(4rem+env(safe-area-inset-top,0px))] md:top-auto md:bottom-5"
     : "bottom-[calc(5rem+env(safe-area-inset-bottom,0px))] md:bottom-5";
 
+  const politeToasts = toasts.filter(
+    (toast) => toast.tone === "info" || toast.tone === "success"
+  );
+  const assertiveToasts = toasts.filter(
+    (toast) => toast.tone === "error" || toast.tone === "warning"
+  );
+
+  const renderToast = (toast: (typeof toasts)[number]) => {
+    const isAlert = toast.tone === "error" || toast.tone === "warning";
+    return (
+      <div
+        key={toast.id}
+        role={isAlert ? "alert" : "status"}
+        className={`pointer-events-auto flex max-w-sm items-center gap-2.5 rounded-2xl border px-3.5 py-2.5 text-xs shadow-2xl backdrop-blur-xl ${
+          TONE_STYLES[toast.tone]
+        }`}
+      >
+        {toast.tone === "success" ? (
+          <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
+        ) : toast.tone === "error" ? (
+          <AlertCircle className="h-4 w-4 shrink-0 text-rose-300" />
+        ) : toast.tone === "warning" ? (
+          <AlertCircle className="h-4 w-4 shrink-0 text-amber-300" />
+        ) : (
+          <Info className="h-4 w-4 shrink-0 text-neon-blue" />
+        )}
+        <span className="min-w-0 flex-1 break-words">{toast.message}</span>
+        <button
+          type="button"
+          onClick={() => dismissToast(toast.id)}
+          aria-label="Dismiss notification"
+          className="flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded p-0.5 text-slate-400 hover:text-white md:min-h-0 md:min-w-0"
+        >
+          <X className="h-3.5 w-3.5" />
+        </button>
+      </div>
+    );
+  };
+
   return (
     <div
-      aria-live="polite"
-      aria-relevant="additions text"
       className={`pointer-events-none fixed inset-x-0 z-50 flex flex-col items-end gap-2 px-4 ${positionClass}`}
     >
-      {toasts.map((toast) => {
-        const isAlert = toast.tone === "error" || toast.tone === "warning";
-        return (
-          <div
-            key={toast.id}
-            role={isAlert ? "alert" : "status"}
-            className={`pointer-events-auto flex max-w-sm items-center gap-2.5 rounded-2xl border px-3.5 py-2.5 text-xs shadow-2xl backdrop-blur-xl ${
-              TONE_STYLES[toast.tone]
-            }`}
-          >
-            {toast.tone === "success" ? (
-              <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
-            ) : toast.tone === "error" ? (
-              <AlertCircle className="h-4 w-4 shrink-0 text-rose-300" />
-            ) : toast.tone === "warning" ? (
-              <AlertCircle className="h-4 w-4 shrink-0 text-amber-300" />
-            ) : (
-              <Info className="h-4 w-4 shrink-0 text-neon-blue" />
-            )}
-            <span className="min-w-0 flex-1 break-words">{toast.message}</span>
-            <button
-              type="button"
-              onClick={() => dismissToast(toast.id)}
-              aria-label="Dismiss notification"
-              className="flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded p-0.5 text-slate-400 hover:text-white md:min-h-0 md:min-w-0"
-            >
-              <X className="h-3.5 w-3.5" />
-            </button>
-          </div>
-        );
-      })}
+      <div
+        aria-live="polite"
+        aria-relevant="additions text"
+        className="flex flex-col items-end gap-2"
+      >
+        {politeToasts.map(renderToast)}
+      </div>
+      <div
+        aria-live="assertive"
+        aria-relevant="additions text"
+        className="flex flex-col items-end gap-2"
+      >
+        {assertiveToasts.map(renderToast)}
+      </div>
     </div>
   );
 }
